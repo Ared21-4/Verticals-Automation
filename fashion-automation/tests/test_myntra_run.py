@@ -536,7 +536,7 @@ def test_output_workbook_sheets(run, cfg):
     wb = openpyxl.load_workbook(run.outputs["deliverable"])
     assert wb.sheetnames == ["Contents",
                              cfg["reference"]["output_template_sheet"][:31],
-                             "Source", "Key"]
+                             "Source", "History", "History MoM", "History YoY", "Key"]
 
 
 def test_output_filenames_are_readable(run):

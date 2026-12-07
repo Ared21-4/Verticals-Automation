@@ -467,6 +467,7 @@ def write_output_workbook(path: str | Path, ctx: dict[str, Any]) -> Path:
         band = not band
         r2 += 1
 
+    _history_sheets(wb, ref, est, cfg, month)                  # the stored series, so the Output carries its history too
     _legend(wb)
     # Contents first, then the upload sheet.
     wb.move_sheet("Contents", offset=-(wb.sheetnames.index("Contents")))

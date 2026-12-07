@@ -250,15 +250,14 @@ def _hero(files: dict[str, str]) -> None:
 _hero(paths)
 
 # Nine tools in four groups: the monthly run (steps 1-4), history, the deliverables, and client QC.
-g_run, g_hist, g_out, tab_qc = st.tabs(["Monthly run", "History & collate", "Deliverables", "Client QC"])
+g_run, tab_history, g_out, tab_qc = st.tabs(["Monthly run", "History", "Deliverables", "Client QC"])
 with g_run:
     tab_upload, tab_weights, tab_run, tab_review = st.tabs(
         ["1 · Upload", "2 · Weights", "3 · Run all" if BATCH else "3 · Validate & run",
          "4 · Results" if BATCH else "4 · Review"])
-with g_hist:
-    tab_history, tab_collate = st.tabs(["History", "Collate"])
 with g_out:
-    tab_rebuild, tab_webform = st.tabs(["Edited Analysis", "Webform"])
+    tab_rebuild, tab_cons, tab_collate, tab_webform = st.tabs(
+        ["From edited Analysis", "Consolidate Outputs", "Collate Analysis", "Webform"])
 
 
 # ================================================================= 1. UPLOAD
@@ -915,9 +914,74 @@ with tab_history:
 
 # ================================================================= 6. COLLATE
 
+with tab_cons:
+    with st.container(border=True):
+        section("Consolidate players' Outputs for a month",
+                "Add the Output workbooks of any players for one month. You get one Excel file: a Summary of the headline "
+                "figures, an All-players sheet, and a tab per player with its history from the reference, that month's "
+                "Output, and MoM and YoY.")
+        c_outs = st.file_uploader("Output workbooks (one per player)", type=["xlsx"], accept_multiple_files=True,
+                                  key="cons_outputs")
+        if c_outs:
+            from bpc_intel.export import consolidate as cons
+            _bi = (st.session_state.get("batch_inputs") or {}).get("reference")
+            cons_ref = _bi[0] if isinstance(_bi, list) and _bi else BUILTIN_PATH
+            known_ = [r["name"] for r in rows]
+            parsed = []
+            for u in c_outs:
+                try:
+                    o = cons.read_output(_persist(u))
+                    canon = cons.canonical(o["player"], known_)
+                    if not canon or not o["month"]:
+                        st.warning(f"{u.name}: read as '{o['player']}', '{o['label']}', which is not a player and month in this "
+                                   "portal, so it is left out. (Analysis files go in the Collate Analysis tab.)")
+                        continue
+                    o["player"], o["file"] = canon, u.name
+                    parsed.append(o)
+                except Exception as e:
+                    st.warning(f"{u.name}: not an Output workbook ({e}); left out.")
+            if parsed:
+                months_ = Counter(o["month"] for o in parsed)
+                order_ = sorted(months_, key=lambda m_: (-months_[m_], m_), reverse=False)
+                pick = st.selectbox("Month", order_, format_func=lambda m_: f"{month_label(m_)} ({months_[m_]} file{'s' if months_[m_] > 1 else ''})",
+                                    key="cons_month")
+                chosen: dict[str, dict] = {}
+                for o in parsed:
+                    if o["month"] != pick:
+                        st.warning(f"{o['file']}: {o['player']}, {month_label(o['month'])} is not {month_label(pick)}, so it is left out.")
+                    elif o["player"] in chosen:
+                        st.warning(f"{o['file']}: {o['player']} is already added (from {chosen[o['player']]['file']}); this one is left out.")
+                    else:
+                        chosen[o["player"]] = o
+                st.caption("Players: " + (", ".join(chosen) or "none"))
+                if chosen and st.button(f"Build the consolidated workbook ({len(chosen)} player{'s' if len(chosen) > 1 else ''})",
+                                        type="primary", key="cons_build"):
+                    target = Path("outputs") / f"Consolidated outputs {month_label(pick).replace(chr(39), ' 20')}.xlsx"
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        with st.spinner("Adding each player's history"):
+                            try:
+                                out_, notes_ = cons.build(list(chosen.values()), pick, cons_ref, target)
+                            except PermissionError:
+                                import datetime as _dt
+                                alt_ = target.with_name(f"{target.stem} {_dt.datetime.now():%H%M%S}.xlsx")
+                                out_, notes_ = cons.build(list(chosen.values()), pick, cons_ref, alt_)
+                                notes_.append(f"{target.name} is open in Excel, so this was saved as {alt_.name}.")
+                        st.session_state.cons_out = (str(out_), notes_)
+                    except Exception as e:
+                        st.session_state.cons_out = None
+                        st.error(f"Could not consolidate: {type(e).__name__}: {e}")
+        cs_ = st.session_state.get("cons_out")
+        if cs_ and Path(cs_[0]).exists():
+            st.success("Built. Summary, All players, and a tab per player.")
+            for n_ in cs_[1]:
+                st.warning(n_)
+            st.download_button("Download the consolidated workbook", Path(cs_[0]).read_bytes(), file_name=Path(cs_[0]).name,
+                               type="primary", key="cons_dl",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 with tab_collate:
     with st.container(border=True):
-        section("Collate players' analysis files",
+        section("Collate players' Analysis workbooks",
                 "Add the Analysis workbooks of any players, from any run. You get one Excel file with a "
                 "comparison of all of them and a tab for each player, with its full history.")
         ups = st.file_uploader("Analysis workbooks", accept_multiple_files=True, type=["xlsx"],
@@ -1022,38 +1086,6 @@ with tab_rebuild:
                                file_name="Output files.zip", type="primary", key="rb_dl_zip",
                                mime="application/zip")
 
-    with st.container(border=True):
-        section("Add the units rows to Analysis workbooks you already edited",
-                "Analysis files made before the units-by-category rows existed do not have them. Upload those "
-                "files and get each back with a Units by category block added below its last row. Your edits, "
-                "formulas and overrides are not touched; this month's units are formulas on the file's own GMV "
-                "and ASP cells, so changing either flows through.")
-        old_ups = st.file_uploader("Older Analysis workbooks", type=["xlsx"], accept_multiple_files=True,
-                                   key="units_files", label_visibility="collapsed")
-        if old_ups and st.button(f"Add units rows to {len(old_ups)} file{'s' if len(old_ups) > 1 else ''}",
-                                 key="units_go"):
-            from bpc_intel.export.from_analysis import add_units_to_analysis
-            fixed = []
-            for u in old_ups:
-                src = _persist(u)
-                dst = Path(src).with_name(f"{Path(u.name).stem} (units added).xlsx")
-                try:
-                    info = add_units_to_analysis(src, dst)
-                    fixed.append({"file": u.name, "path": str(dst), "added": info["added"], "error": None})
-                except Exception as e:
-                    fixed.append({"file": u.name, "error": str(e)})
-            st.session_state.units_fixed = fixed
-        for i, f_ in enumerate(st.session_state.get("units_fixed") or []):
-            if f_.get("error"):
-                st.error(f"{f_['file']}: {f_['error']}")
-            elif Path(f_["path"]).exists():
-                st.success(f"{f_['file']}: {f_['added']} rows added.")
-                st.download_button("Download", Path(f_["path"]).read_bytes(), file_name=Path(f_["path"]).name,
-                                   key=f"units_dl_{i}",
-                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        st.caption("Where the file has no GMV row for a category, its share and ASP are rolled forward from last "
-                   "month and the last category takes the remainder of shipped GMV, so those rows are approximate. "
-                   "Saved as a new file; Excel comments added as threaded replies are not carried across.")
 
 
 # ================================================================= 8. WEBFORM

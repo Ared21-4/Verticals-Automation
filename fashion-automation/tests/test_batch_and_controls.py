@@ -557,7 +557,7 @@ def test_an_edited_analysis_rebuilds_the_output_file_in_place(tmp_path_factory):
     assert out == before, "the Output file already there is the one replaced"
     assert info["edited"] == 1 and info["had_run_data"]
     o = openpyxl.load_workbook(out)
-    assert o.sheetnames == ["Contents", "Myntra-WF", "Source", "Key"]
+    assert o.sheetnames == ["Contents", "Myntra-WF", "Source", "History", "History MoM", "History YoY", "Key"]
     up = next(row for row in o["Myntra-WF"].iter_rows(min_row=2) if row[2].value == 241)
     assert up[4].value == 4321.0
     src = next(row for row in o["Source"].iter_rows(min_row=5) if row[0].value == 241)

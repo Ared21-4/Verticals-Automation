@@ -142,7 +142,7 @@ def test_audit_summary_shows_apparel_gmv(runs):
 def test_output_format_is_the_same_for_every_player(runs):
     for n, r in runs.items():
         wb = openpyxl.load_workbook(r.outputs["deliverable"])
-        assert wb.sheetnames == ["Contents", "Myntra-WF", "Source", "Key"], n
+        assert wb.sheetnames == ["Contents", "Myntra-WF", "Source", "History", "History MoM", "History YoY", "Key"], n
         ws = wb["Myntra-WF"]
         assert [ws.cell(1, c).value for c in range(1, 5)] == [
             "parent_question", "parameter_name", "par_id", "unit"]
