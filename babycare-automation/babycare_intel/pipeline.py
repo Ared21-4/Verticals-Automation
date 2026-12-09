@@ -16,7 +16,7 @@ from typing import Any
 from .config_resolver import (available_players as _available_players,
                               has_player_config, player_key, resolve_config)
 from .domain import Finding, Severity, month_label, shift_months
-from .history import apply_overlay, calibration_records, save_month
+from .history import apply_consolidated, apply_overlay, calibration_records, is_consolidated, save_month
 from .reference_store import default_reference, resolve_reference, workbook_has_player
 from .engine import calibrate as cal_mod
 from .engine.corroborate import corroborate
@@ -207,6 +207,9 @@ def run_month(
     """
     builtin = default_reference()
     fallback_note = ""
+    consol = None
+    if reference_path and is_consolidated(reference_path):
+        consol, reference_path = reference_path, None          # history source, not a master: use the built-in reference
     if reference_path and builtin and not workbook_has_player(reference_path, player):
         # An uploaded workbook that holds other players (or one player) cannot serve this one.
         fallback_note = (f"The uploaded reference has no sheet for {player}, so the built-in history "
@@ -238,6 +241,8 @@ def run_month(
             ref = load_reference(reference_path, cfg)
             saved_notes = apply_overlay(ref, store.root, player_key(cfg["player"]),
                                         authoritative=not is_builtin)
+            if consol:
+                saved_notes += apply_consolidated(ref, consol, cfg["player"])
             if not is_builtin:
                 store.save_input(run_id, reference_path, "reference")
             record("built-in reference" if is_builtin else "reference workbook",
@@ -246,9 +251,12 @@ def run_month(
                    + (f"; {len(saved_notes)} saved month(s) applied" if saved_notes else ""),
                    f"{month_label(ref.months[0])}–{month_label(ref.months[-1])}" if ref.months else "")
         except Exception as e:
+            detail = (f"{Path(reference_path).name} has no model sheet for {cfg['player']}, so it is not a master "
+                      "reference workbook for this player. Outputs, Analysis files and the Consolidated workbook are not "
+                      "references; leave the reference out to use the built-in one.") \
+                if isinstance(e, KeyError) and e.args == ("model_sheet",) else f"{type(e).__name__}: {e}"
             findings.append(Finding("REF_READ_FAILED", Severity.ERROR,
-                                    "Could not read the reference workbook.",
-                                    f"{type(e).__name__}: {e}", blocking=True))
+                                    "Could not read the reference workbook.", detail, blocking=True))
             record("reference workbook", reference_path, "failed", str(e))
     else:
         record("reference workbook", None, "missing")

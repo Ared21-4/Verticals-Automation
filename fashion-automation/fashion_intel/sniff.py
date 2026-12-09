@@ -35,6 +35,11 @@ def sniff_file(path: str | Path) -> str:
     except Exception:
         return "other"
     try:
+        names = set(wb.sheetnames)
+        if {"Summary", "All players"} <= names:
+            return "reference"   # the Consolidated Outputs workbook: used as a history source for the players it holds
+        if {"Contents", "Source", "Key"} <= names or "Run data" in names:
+            return "other"        # one of our own deliverables (Output, Analysis, Consolidated): not a reference
         cfg = load_player_list()
         cfg_players = {x["sheet"] for x in cfg["players"]}
         known = cfg_players | set(cfg.get("templates", []))

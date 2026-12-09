@@ -118,3 +118,50 @@ def calibration_records(root: str | Path, key: str, before: str) -> list[dict[st
         if m < before and b.get("calibration"):
             out.append({"month": m, **b["calibration"]})
     return out
+
+
+def is_consolidated(path) -> bool:
+    """True for the Consolidated Outputs workbook (Summary + All players + a tab per player)."""
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(path, read_only=True)
+        names = set(wb.sheetnames)
+        wb.close()
+        return {"Summary", "All players"} <= names
+    except Exception:
+        return False
+
+
+def apply_consolidated(ref, path, player: str) -> list[str]:
+    """Add the Output month on this player's tab of a Consolidated Outputs workbook to the reference."""
+    import re
+    import openpyxl
+    from .export.clientqc import OUT_PCT_POINTS, month_key, norm
+    wb = openpyxl.load_workbook(path, data_only=True)
+    try:
+        key = norm(player).replace(" ", "")
+        tab = next((n for n in wb.sheetnames if n not in ("Summary", "All players") and norm(n).replace(" ", "") == key), None)
+        if tab is None:
+            return [f"The consolidated workbook has no tab for {player}."]
+        ws = wb[tab]
+        head = [c.value for c in ws[4]]
+        col = next((i for i, h in enumerate(head) if "(Output)" in str(h)), None)
+        month = month_key(re.sub(r"\s*\(Output\).*", "", str(head[col]))) if col is not None else None
+        if not month:
+            return [f"{tab}: could not find the Output column."]
+        n = 0
+        for r in ws.iter_rows(min_row=5, values_only=True):
+            if not isinstance(r[3], (int, float)) or not isinstance(r[col], (int, float)):
+                continue
+            row = ref.par_to_row.get(int(r[3]))
+            if not row:
+                continue
+            v = float(r[col]) / 100 if OUT_PCT_POINTS and "%" in str(r[2] or "") else float(r[col])
+            ref.series.setdefault(row, {})[month] = v
+            n += 1
+        if month not in ref.month_cols:
+            ref.month_cols[month] = -1
+            ref.months = sorted(set(ref.months) | {month})
+        return [f"History: {month} taken from the consolidated workbook ({n} values)."]
+    finally:
+        wb.close()
