@@ -1218,6 +1218,96 @@ def _analysis_row(ws, r, sno, t, hist, yhist, cur, v, lay, rel_rngs, pp_rngs) ->
         f"{L(c_avg + 2)}{r}:{L(c_avg + 3)}{r}"])
 
 
+# ================================================================== reconciliation checks
+
+FILL_CHECK = PatternFill("solid", fgColor="F2F2F2")
+CHECK_HEAD = "Reconciliation checks - the categories against the platform (all should be 0)"
+
+
+def check_specs(cfg: dict) -> list[dict]:
+    """Rows under the headline figures that prove the category split ties to the platform: the category shipped GMV
+    adds up to the platform's, and the category shares add up to 100%. Built from the category tree in the config."""
+    tree = cfg.get("category_tree") or {}
+    mt = cfg.get("metrics") or {}
+    leaves = tree.get("leaves") or []
+    gp = [lf["gmv"] for lf in leaves if lf.get("gmv") is not None]
+    sp = [lf["share"] for lf in leaves if lf.get("share") is not None]
+    specs: list[dict] = []
+    if gp and mt.get("shipped_gmv") is not None:
+        specs += [
+            dict(key="s_sum", label="Sum of category Shipped GMV (INR Cr)", unit="INR Cr", fmt="#,##0.00", kind="sum", pars=gp),
+            dict(key="s_chk", label="Check: category Shipped GMV less platform Shipped GMV", unit="INR Cr", fmt="0.000",
+                 kind="diff", of="s_sum", plat=mt["shipped_gmv"])]
+    if sp:
+        specs += [
+            dict(key="p_sum", label="Sum of category shares of shipped GMV (%)", unit="%", fmt="0.00%", kind="sum", pars=sp),
+            dict(key="p_chk", label="Check: category shares less 100%", unit="%", fmt="0.000%", kind="one", of="p_sum")]
+    return specs
+
+
+def _reserve_checks(ws, r: int, specs: list[dict], ncols: int) -> tuple[dict[str, int], int]:
+    """The heading and one row per check; the formulas are written once every row they read has a position."""
+    for i in range(1, ncols + 1):
+        ws.cell(r, i).fill = FILL_CHECK
+    ws.cell(r, 3, CHECK_HEAD).font = TD_B
+    r += 1
+    rows: dict[str, int] = {}
+    for sp in specs:
+        rows[sp["key"]] = r
+        ws.cell(r, 3, sp["label"]).font = TD_B if sp["kind"] != "sum" else TD
+        ws.cell(r, 4, sp["unit"]).font = TD
+        for i in range(1, ncols + 1):
+            ws.cell(r, i).border = BOX
+            if sp["kind"] != "sum":
+                ws.cell(r, i).fill = FILL_CHECK
+        r += 1
+    return rows, r
+
+
+def _month_cols(lay: dict) -> list[int]:
+    n = lay["n"]
+    return list(range(lay["c_yag"], lay["c_yag"] + n)) + list(range(lay["c_rec"], lay["c_rec"] + n))
+
+
+def _write_checks(ws, rows: dict[str, int], specs: list[dict], arow: dict[int, int], lay: dict) -> None:
+    """The check formulas in every month column (blank where a figure they read is missing), coloured red / green."""
+    from openpyxl.formatting.rule import FormulaRule
+    L = get_column_letter
+    for sp in specs:
+        r = rows.get(sp["key"])
+        if r is None:
+            continue
+        for c in _month_cols(lay):
+            cl = L(c)
+            at = lambda p: f"{cl}{arow[p]}"
+            f = None
+            if sp["kind"] == "sum":
+                ps = [p for p in sp["pars"] if p in arow]
+                if ps:
+                    f = f'=IF(COUNT({",".join(at(p) for p in ps)})={len(ps)},{"+".join(at(p) for p in ps)},"")'
+            elif sp["kind"] == "diff" and sp["plat"] in arow:
+                s = f"{cl}{rows[sp['of']]}"
+                f = f'=IF(AND(ISNUMBER({s}),ISNUMBER({at(sp["plat"])})),{s}-{at(sp["plat"])},"")'
+            elif sp["kind"] == "one":
+                s = f"{cl}{rows[sp['of']]}"
+                f = f'=IF(ISNUMBER({s}),{s}-1,"")'
+            if f:
+                cell = ws.cell(r, c, f)
+                cell.number_format = sp["fmt"]
+                cell.font = TD_B if sp["kind"] != "sum" else TD
+        if sp["kind"] != "sum":
+            tol = 0.0005 if sp["unit"] == "%" else 0.005       # 0.05 pp for a share; 0.005 Cr for a GMV
+            for c0, c1 in ((lay["c_yag"], lay["c_yag"] + lay["n"] - 1), (lay["c_rec"], lay["c_rec"] + lay["n"] - 1)):
+                a = f"{L(c0)}{r}"
+                ws.conditional_formatting.add(f"{a}:{L(c1)}{r}", FormulaRule(
+                    formula=[f"AND(ISNUMBER({a}),ABS({a})>{tol})"], font=Font(color="9C0006", bold=True),
+                    fill=PatternFill("solid", bgColor="FFC7CE")))
+                ws.conditional_formatting.add(f"{a}:{L(c1)}{r}", FormulaRule(
+                    formula=[f"AND(ISNUMBER({a}),ABS({a})<={tol})"], font=Font(color="006100", bold=True),
+                    fill=PatternFill("solid", bgColor="C6EFCE")))
+
+
+
 def write_analysis_workbook(path: str | Path, ctx: dict[str, Any], n_months: int = 5) -> Path:
     """The month beside its recent past and the same months a year earlier, with MoM and YoY.
 
@@ -1286,6 +1376,8 @@ def write_analysis_workbook(path: str | Path, ctx: dict[str, Any], n_months: int
     curv: dict[int, Any] = {}                    # par_id -> this month's figure, for the formulas
     grp_rows: list[int] = []                     # section banner rows, shaded across the period blocks too
     cur_col = L(c_rec + n - 1)
+    specs = check_specs(cfg)
+    check_rows: dict[str, int] | None = None
     for t, sec in analysis_template(ref, est, cfg):
         if sec == "Not available this month":
             continue
@@ -1305,6 +1397,8 @@ def write_analysis_workbook(path: str | Path, ctx: dict[str, Any], n_months: int
             grp_rows.append(r)
             r += 1
         q = (t.parent_question or "").strip()
+        if specs and check_rows is None and sec == "Key metrics" and q:
+            check_rows, r = _reserve_checks(ws, r, specs, len(heads))      # under the headline figures
         if q and q != last_q:
             last_q = q
             ws.cell(r, 3, q).font = TD_B
@@ -1317,6 +1411,8 @@ def write_analysis_workbook(path: str | Path, ctx: dict[str, Any], n_months: int
 
     add_growth_colours(ws, rel_rngs, pp_rngs)
     _link_formulas(ws, arow, cur_col, curv, cfg, month)
+    if specs:
+        _write_checks(ws, check_rows or {}, specs, arow, lay)
     add_deviation_sheets(wb, ctx)
     months_, col_of, layout = _history_sheets(wb, ref, est, cfg, month)
     _period_sheets(wb, cfg, month, months_, col_of, layout)

@@ -127,13 +127,18 @@ def test_units_that_do_not_fit_the_model_are_recorded_not_used(run):
 # -------------------------------------------------------------- categories
 
 def test_category_gmv_comes_from_the_mis(run, gm):
+    """Every reported category keeps its MIS share of the reported mix. The mix is scaled by one common factor to leave
+    room for the categories the MIS left blank (they stay in the output from history), so the parts still add up."""
     shipped = val(run, 243).value
     total = gm.category_total_cr
     by = {c.label: c for c in gm.categories}
+    ratios = []
     for label, par in (("Women's Westernwear", 1539), ("Women's Ethnicwear", 1538),
                        ("Jewellery", 1552), ("Men's Westernwear", 1544)):
-        assert val(run, par).value == pytest.approx(by[label].gmv_cr / total * shipped, rel=1e-9)
         assert val(run, par).provenance is Provenance.DERIVED
+        ratios.append(val(run, par).value / (by[label].gmv_cr / total * shipped))
+    assert ratios == pytest.approx([ratios[0]] * len(ratios), rel=1e-9)          # one common factor
+    assert 0.5 < ratios[0] <= 1.0
 
 
 def test_category_asp_is_reported(run):
@@ -142,10 +147,14 @@ def test_category_asp_is_reported(run):
     assert val(run, 1377).value == 1200
 
 
-def test_categories_the_mis_left_blank_are_null_not_estimated(run):
+def test_categories_the_mis_left_blank_stay_in_the_output_from_history(run):
+    """A zero in the MIS means the cell was not filled in (the platform cannot stop selling a category in a month), so a
+    category with a history keeps an estimated share instead of vanishing from the output and the parent totals."""
     for par in (1546, 1543, 1553):      # men's sportswear, men's ethnic, LTA: all zero in the MIS
         v = run.estimate.value_for_par(run.reference, par)
-        assert v is None or v.is_null
+        assert v is not None and not v.is_null and v.value > 0
+        assert v.provenance is Provenance.ESTIMATED
+    assert any(f.code == "MIS_CATEGORY_BLANK_KEPT" for f in run.all_findings)
 
 
 def test_the_apparel_tree_adds_up_and_fits_the_platform(run):

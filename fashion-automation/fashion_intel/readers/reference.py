@@ -281,7 +281,66 @@ def load_reference(path: str, cfg: dict) -> ReferenceModel:
         template=template, calibration=calibration,
     )
     _extend_own_layout(model, cfg)
+    _add_segment_aov(model, cfg)
     return model
+
+
+def _add_segment_aov(model: ReferenceModel, cfg: dict) -> None:
+    """Show each category's AOV, which the category gross transactions are built from.
+
+    The sheet carries a 'Category AOV' block (Fashion, Home & Furniture, BPC) with no par_id, and the Output
+    and the Analysis left it out, so the category transactions could not be traced. Each row is addressed
+    as SYNTHETIC_BASE + its sheet row and added to the template under 'Category AOV'.
+    """
+    existing = {t.par_id for t in model.template}
+    # The category gross GMVs, which the AOV and the category transactions are read against.
+    for seg in (cfg.get("segments") or {}).values():
+        r = seg.get("gross_gmv") if isinstance(seg, dict) else None
+        par = model.row_to_par.get(r) if isinstance(r, int) else None
+        if par is None or par in existing or r not in model.row_names:
+            continue
+        if not any(model.series.get(r, {}).get(m) is not None for m in model.months[-12:]):
+            continue
+        model.template.append(ParameterRow(
+            parent_question="Category Gross GMV (INR Cr)",
+            parameter_name=f"{model.row_names[r].strip()} Gross GMV (INR Cr)",
+            par_id=par, unit="INR Cr", row=-1, added=True))
+        existing.add(par)
+    # The cancellation and basket the category gross GMV and AOV are built from, so each figure traces.
+    for key, head, suffix, unit in (("cancellation", "Category Cancellation (%)", "Cancellation (%)", "%"),
+                                    ("basket", "Category Basket Size (#)", "Basket Size (#)", "#"),
+                                    ("users", "Category MTU (Mn)", "MTU (Mn)", "Mn")):
+        for seg in (cfg.get("segments") or {}).values():
+            r = seg.get(key) if isinstance(seg, dict) else None
+            if not isinstance(r, int) or r not in model.row_names:
+                continue
+            par = model.row_to_par.get(r)
+            if par is None:
+                par = SYNTHETIC_BASE + r
+                model.par_to_row[par] = r
+                model.row_to_par[r] = par
+            if par in existing or not any(model.series.get(r, {}).get(m) is not None
+                                          for m in model.months[-12:]):
+                continue
+            model.template.append(ParameterRow(
+                parent_question=head, parameter_name=f"{model.row_names[r].strip()} {suffix}",
+                par_id=par, unit=unit, row=-1, added=True))
+            existing.add(par)
+    for seg in (cfg.get("segments") or {}).values():
+        r = seg.get("aov") if isinstance(seg, dict) else None
+        if not isinstance(r, int) or r not in model.row_names or model.row_to_par.get(r) is not None:
+            continue
+        if not any(model.series.get(r, {}).get(m) is not None for m in model.months[-12:]):
+            continue
+        par = SYNTHETIC_BASE + r
+        model.par_to_row[par] = r
+        model.row_to_par[r] = par
+        if par in existing:
+            continue
+        model.template.append(ParameterRow(
+            parent_question="Category AOV (INR)", parameter_name=f"{model.row_names[r].strip()} AOV (INR)",
+            par_id=par, unit="INR", row=-1, added=True))
+        existing.add(par)
 
 
 

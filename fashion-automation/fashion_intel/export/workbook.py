@@ -264,6 +264,11 @@ def derived_history(ref, cfg) -> dict[int, dict[str, float]]:
         d = {m: t / have(fp)[m] for m, t in t_s.items() if have(fp).get(m)}
         if d:
             out[mp] = d
+    for row, gpar, spar, _typed in own_share_pairs(ref, cfg):  # Tata CLiQ / Snapdeal: each category's share, every month
+        g = {m: v for m in ref.months if (v := ref.value(row, m)) is not None}
+        d = {m: x / shipped[m] for m, x in g.items() if shipped.get(m)}
+        if d:
+            out[spar] = d
     ref._derived_history = out
     return out
 
@@ -342,6 +347,20 @@ def unit_layout(ref):
         for i, e in enumerate(ents):
             e["top"] = i not in child
             e["kids"] = [ents[x]["par"] for x in e["kids"]]
+        # A heading the sheet leaves blank (Women Clothing, Men Clothing, Accessories on M&S): it is the sum of the
+        # top-level rows under it, up to the next heading, so its units and its % of shipped units are filled in.
+        # The total still sums the same top-level rows, so it does not change.
+        for i, e in enumerate(ents):
+            if e["leaf"] or e["kids"]:
+                continue
+            fol = []
+            for x in ents[i + 1:]:
+                if not x["leaf"] and not x["kids"]:
+                    break
+                if x["top"]:
+                    fol.append(x["par"])
+            if fol:
+                e["kids"], e["top"] = fol, False
         out = {"entries": ents, "total": {"row": h_it, "par": UNIT_BASE + h_it,
                                           "label": "Total items shipped"}}
     ref._unit_layout = out
@@ -435,6 +454,60 @@ def _unit_rows(ref, cfg, present: set[int], est=None) -> list[tuple[Any, str]]:
     return out
 
 
+OWN_SHARE_BASE = 720000                         # synthetic par_id of a category's share of shipped GMV (+ its sheet row)
+
+
+def _row_to_par(ref) -> dict[int, int]:
+    """Sheet row -> par_id, including the rows of the Category GMV / ASP / items blocks."""
+    out = dict(ref.row_to_par)
+    blk = item_blocks(ref)
+    if blk:
+        for e in blk["entries"]:
+            out.setdefault(e["grow"], e["gpar"])
+            out.setdefault(e["arow"], e["apar"])
+            out.setdefault(e["irow"], e["ipar"])
+        out.setdefault(blk["total"]["row"], blk["total"]["par"])
+    return out
+
+
+def own_share_pairs(ref, cfg) -> list[tuple[int, int, int, bool]]:
+    """(sheet row, GMV par, share par, typed) of each category in Tata CLiQ's and Snapdeal's partition of shipped GMV: the
+    GMVs their sheets make as a parent x a share (the share is typed, `typed` True), and the top-level categories with
+    nothing beneath them (the share is GMV over the platform's, a formula). A share is the category's part of the
+    platform's shipped GMV, as the other Fashion players show it, so together they add up to 100%."""
+    from ..engine import ownmodel
+    from .webform import OWN_LAYOUT, slug
+    if ref is None or slug(cfg.get("display_name") or "") not in OWN_LAYOUT:
+        return []
+    m = ownmodel.build(ref)
+    if m is None:
+        return []
+    r2p = _row_to_par(ref)
+    rows = [(r, True) for r in m.share_leaves] + [(r, False) for r in m.extra_shares]
+    return [(r, r2p[r], OWN_SHARE_BASE + r, typed) for r, typed in sorted(rows) if r in r2p]
+
+
+def _own_share_rows(ref, est, cfg) -> list[Any]:
+    """Template rows for those shares, with this month's figure set on the estimate (category GMV / platform shipped GMV)."""
+    from ..domain import Confidence, Value
+    from ..readers.reference import ParameterRow
+    pairs = own_share_pairs(ref, cfg)
+    sp = (cfg.get("metrics") or {}).get("shipped_gmv")
+    sh = est.value_for_par(ref, sp) if pairs and sp is not None else None
+    out = []
+    for row, gpar, spar, _typed in pairs:
+        name = str(ref.row_names.get(row) or "").strip()
+        out.append(ParameterRow("Category Shipped % GMV", f"{name} (% of shipped GMV)", spar, "%", 0, added=True))
+        g = est.value_for_par(ref, gpar)
+        if (sh is not None and not sh.is_null and sh.value and g is not None and not g.is_null
+                and spar not in est.by_par):
+            est.set_par(spar, Value(g.value / sh.value, Provenance.DERIVED, "%",
+                                    source="Category GMV / platform shipped GMV",
+                                    method="Share of platform shipped GMV: the category GMV over the platform's",
+                                    confidence=Confidence.MEDIUM))
+    return out
+
+
 def analysis_template(ref, est, cfg) -> list[tuple[Any, str]]:
     """`ordered_template` for the analysis sheets: GMV, AOV, ASP and the other major metrics on top.
 
@@ -448,6 +521,7 @@ def analysis_template(ref, est, cfg) -> list[tuple[Any, str]]:
     rows = ordered_template(ref, est, cfg)
     units = _unit_rows(ref, cfg, {t.par_id for t, _s in rows}, est)
     live = [(t, s) for t, s in rows if s != "Not available this month"]
+    live += [(t, "Category shipped % GMV") for t in _own_share_rows(ref, est, cfg)]
     tail = [(t, s) for t, s in rows if s == "Not available this month"]
     by_par: dict[int, Any] = {}
     for t, _s in live:
@@ -467,10 +541,11 @@ def analysis_template(ref, est, cfg) -> list[tuple[Any, str]]:
             if pat.search(q) and "excluding" not in q.lower() and t.par_id not in taken:
                 taken.add(t.par_id)
                 key.append(t)
+    from .seglayout import apply_segment_layout
     if not key:
-        return live + units + tail
+        return apply_segment_layout(live + units + tail, ref, cfg)
     rest = [(t, s) for t, s in live if t.par_id not in taken]
-    return [(t, "Key metrics") for t in key] + rest + units + tail
+    return apply_segment_layout([(t, "Key metrics") for t in key] + rest + units + tail, ref, cfg)
 
 
 def _note(ws: Worksheet, row: int, text: str, width: int = 6) -> int:
@@ -1182,7 +1257,8 @@ def _excel_formula(fm: str, col: str, par_of, cell) -> str | None:
     return "=" + re.sub(r"\x00(\d+)\x00", lambda mm: cell(int(mm.group(1))), f)
 
 
-def _own_model_formulas(put, linked: set, arow: dict[int, int], col: str, curv: dict[int, Any], ref, cfg: dict) -> None:
+def _own_model_formulas(put, linked: set, arow: dict[int, int], col: str, curv: dict[int, Any], ref, cfg: dict,
+                        ws=None) -> None:
     """Tata CLiQ, Snapdeal: make the categories live formulas, as their sheets define them.
 
     A parent category is the SUM of its parts (so a change to Makeup, Grooming or Beauty Appliances moves BPC), the
@@ -1207,6 +1283,56 @@ def _own_model_formulas(put, linked: set, arow: dict[int, int], col: str, curv: 
     par_of = lambda r: row2par.get(r) if row2par.get(r) in arow else None
     cell = lambda r: f"{col}{arow[par_of(r)]}"
     V = {r: curv.get(p) for r, p in row2par.items() if p in arow and curv.get(p) is not None}
+
+    # a "Total" row the sheet adds up from the category shipped GMVs is the platform's shipped GMV, so a formula that
+    # reads it (Captive / 3PL GMV = share x Total) reads the platform's figure here
+    sp0 = (cfg.get("metrics") or {}).get("shipped_gmv")
+    if sp0 in arow and curv.get(sp0):
+        for r, rel in m.rels.items():
+            if (r not in row2par and str(ref.row_names.get(r) or "").strip().lower() == "total"
+                    and rel.formula.upper().startswith("=SUM(")):
+                x = ownmodel.evaluate(rel, V)
+                if x is not None and abs(x - curv[sp0]) <= 1e-6 * max(1.0, abs(curv[sp0])):
+                    row2par[r] = sp0
+                    V[r] = curv[sp0]
+
+    # a row the sheet moves with another: last month's figure x (this month's driver / last month's driver)
+    if ws is not None:
+        from openpyxl.utils import column_index_from_string
+        pcol = get_column_letter(column_index_from_string(col) - 1)
+        for r, drv in m.prev_rules:
+            p, pd_ = par_of(r), par_of(drv)
+            if p is None or pd_ is None or curv.get(pd_) is None:
+                continue
+            a, b = ws[f"{pcol}{arow[p]}"].value, ws[f"{pcol}{arow[pd_]}"].value
+            if isinstance(a, (int, float)) and isinstance(b, (int, float)) and b:
+                put(p, f"={pcol}{arow[p]}*({col}{arow[pd_]}/{pcol}{arow[pd_]})", a * curv[pd_] / b)
+
+    # category GMV = its share x the platform's shipped GMV, as the other Fashion players do it
+    sp_ = (cfg.get("metrics") or {}).get("shipped_gmv")
+    if sp_ in arow and curv.get(sp_):
+        pairs_ = own_share_pairs(ref, cfg)
+        for _row, gpar, spar, typed in pairs_:
+            if gpar in arow and spar in arow and curv.get(gpar) is not None and curv.get(spar) is not None:
+                if typed:
+                    put(gpar, f"={col}{arow[spar]}*{col}{arow[sp_]}", curv[spar] * curv[sp_])
+                else:
+                    put(spar, f"={col}{arow[gpar]}/{col}{arow[sp_]}", curv[gpar] / curv[sp_])
+        live_ = [(p, curv[p]) for _r, _g, p, _t in pairs_ if p in arow and curv.get(p) is not None]
+        if len(live_) >= 2:                                      # the shares add up to 100%: the largest is what the others leave
+            big_ = max(live_, key=lambda x: x[1])[0]
+            rest_ = [p for p, _v in live_ if p != big_]
+            put(big_, "=1-(" + "+".join(f"{col}{arow[p]}" for p in rest_) + ")", 1 - sum(curv[p] for p in rest_))
+
+    # the category gross GMVs add up to the platform's: the largest category is what the others leave
+    gp_ = (cfg.get("metrics") or {}).get("gross_gmv")
+    _h, grows = ownmodel.block(ref, "category gross gmv")
+    gl = [(r, par_of(r)) for r in grows if par_of(r) and V.get(r)]
+    if gp_ in arow and curv.get(gp_) and len(gl) >= 2:
+        big = max(gl, key=lambda x: V[x[0]])
+        rest = [p for r, p in gl if p != big[1]]
+        put(big[1], f"={col}{arow[gp_]}-" + "-".join(f"{col}{arow[p]}" for p in rest),
+            curv[gp_] - sum(curv[p] for p in rest))
 
     taken: set[int] = set()
     for parent, kids in m.groups:
@@ -1298,10 +1424,12 @@ def _link_formulas(ws, arow: dict[int, int], col: str, curv: dict[int, Any], cfg
                 break
     if have(M, MAU, MAC):                            # transacting users = active users x the MTU/MAU ratio
         put(M, f"={cell(MAU)}*{cell(MAC)}", val(MAU) * val(MAC))
-    if have(F, T, M) and val(M):
+    from .webform import OWN_LAYOUT as _OWN, slug as _slug
+    own_pl = _slug(cfg.get("display_name") or "") in _OWN
+    if own_pl and not have(MAU, MAC) and have(M, T, F) and val(F) and put(M, f"={cell(T)}/{cell(F)}", val(T) / val(F)):
+        pass                                         # no MAU: the sheet's MTU = transactions / frequency
+    elif have(F, T, M) and val(M):
         put(F, f"={cell(T)}/{cell(M)}", val(T) / val(M))
-    elif have(M, T, F) and val(F):
-        put(M, f"={cell(T)}/{cell(F)}", val(T) / val(F))
     if have(M, T):
         for scale in (1e6, 1e3, 1.0):
             if put(M, f"={cell(T)}/{scale:.0f}", val(T) / scale):
@@ -1325,6 +1453,14 @@ def _link_formulas(ws, arow: dict[int, int], col: str, curv: dict[int, Any], cfg
         rest = [p for p in shares if p != resid and p in arow and val(p) is not None]
         if rest and have(resid):
             put(resid, "=1-(" + "+".join(cell(p) for p in rest) + ")", 1 - sum(val(p) for p in rest))
+    if ref is not None and tree:                     # the webform's "Others - others (L2)" is what the itemised shares leave
+        itemised = [p for p in shares + [int(x) for x in tree.get("other_shares", [])] if p in arow and val(p) is not None]
+        for t_ in ref.template:
+            if (t_.unit or "") == "%" and re.match(r"others\s*-\s*others\s*\(l2\)", t_.parameter_name.strip(), re.I) \
+                    and have(t_.par_id) \
+                    and t_.par_id not in itemised and itemised:
+                put(t_.par_id, "=1-(" + "+".join(cell(p) for p in itemised) + ")",
+                    1 - sum(val(p) for p in itemised))
     own = False
     if ref is not None:
         from .webform import OWN_LAYOUT, slug
@@ -1442,6 +1578,43 @@ def _link_formulas(ws, arow: dict[int, int], col: str, curv: dict[int, Any], cfg
             if AS is not None and have(AS) and val(tp):
                 put(AS, f"={cell(S)}*10/{cell(tp)}", val(S) * 10 / val(tp), 5e-3)
 
+    # ---- the balancing segment (Fashion on Myntra) is what the platform leaves after the other segments, on gross
+    #      GMV, gross transactions and MTU, so the segments add up to the platform; its cancellation, AOV and
+    #      basket follow from those.
+    bal_ = cfg.get("balancing_segment")
+    if ref is not None and bal_ in (cfg.get("segments") or {}):
+        segs_ = cfg["segments"]
+        sp_ = {sk: {k: ref.row_to_par.get(r) for k, r in sv.items() if isinstance(r, int)} for sk, sv in segs_.items()}
+        oth_ = [sk for sk in segs_ if sk != bal_]
+        b_ = sp_[bal_]
+        for key_, plat_ in (("gross_gmv", G), ("transactions", T), ("users", M)):
+            ps_ = [sp_[sk].get(key_) for sk in oth_]
+            if have(b_.get(key_), plat_, *ps_):
+                put(b_[key_], f"={cell(plat_)}-" + "-".join(cell(p) for p in ps_),
+                    val(plat_) - sum(val(p) for p in ps_))
+        if have(b_.get("cancellation"), b_.get("shipped_gmv"), b_.get("gross_gmv")) and val(b_["gross_gmv"]):
+            put(b_["cancellation"], f"=1-{cell(b_['shipped_gmv'])}/{cell(b_['gross_gmv'])}",
+                1 - val(b_["shipped_gmv"]) / val(b_["gross_gmv"]))
+        if have(b_.get("aov"), b_.get("gross_gmv"), b_.get("transactions")) and val(b_["transactions"]):
+            put(b_["aov"], f"={cell(b_['gross_gmv'])}*10/{cell(b_['transactions'])}",
+                val(b_["gross_gmv"]) * 10 / val(b_["transactions"]))
+        if have(b_.get("basket"), b_.get("aov"), b_.get("asp")) and val(b_["asp"]):
+            put(b_["basket"], f"={cell(b_['aov'])}/{cell(b_['asp'])}", val(b_["aov"]) / val(b_["asp"]), 2e-2)
+
+    # ---- the category (segment) block: gross GMV = shipped / (1 - cancellation), AOV = ASP x basket,
+    #      gross transactions = gross GMV x 10 / AOV. Each only where it reproduces the figure in the cell.
+    if ref is not None:
+        rp_ = lambda r: ref.row_to_par.get(r) if isinstance(r, int) else None
+        for sv in (cfg.get("segments") or {}).values():
+            g_, sh_, cn_, tx_, ao_, as_, bk_ = (rp_(sv.get(k)) for k in (
+                "gross_gmv", "shipped_gmv", "cancellation", "transactions", "aov", "asp", "basket"))
+            if have(g_, sh_, cn_) and val(cn_) < 1:
+                put(g_, f"={cell(sh_)}/(1-{cell(cn_)})", val(sh_) / (1 - val(cn_)))
+            if have(ao_, as_, bk_):
+                put(ao_, f"={cell(as_)}*{cell(bk_)}", val(as_) * val(bk_))
+            if have(tx_, g_, ao_) and val(ao_):
+                put(tx_, f"={cell(g_)}*10/{cell(ao_)}", val(g_) * 10 / val(ao_))
+
     # ---- BPC total as the sum of its categories
     kids_ = [p for p in (250, 2776, 4571) if p in arow and val(p) is not None]
     if kids_ and 580 in arow and val(580) is not None:
@@ -1476,7 +1649,7 @@ def _link_formulas(ws, arow: dict[int, int], col: str, curv: dict[int, Any], cfg
             tgt, others = present[-1], present[:-1]
             put(tgt, "=1-(" + "+".join(cell(p) for p in others) + ")", 1 - sum(val(p) for p in others))
     if ref is not None:
-        _own_model_formulas(put, linked, arow, col, curv, ref, cfg)
+        _own_model_formulas(put, linked, arow, col, curv, ref, cfg, ws)
     return len(linked)
 
 
@@ -1535,6 +1708,194 @@ def _analysis_row(ws, r, sno, t, hist, yhist, cur, v, lay, rel_rngs, pp_rngs) ->
     (pp_rngs if pct else rel_rngs).extend([
         f"{L(c_mom)}{r}:{L(c_mom + n - 2)}{r}", f"{L(c_yoy)}{r}:{L(c_yoy + n - 1)}{r}",
         f"{L(c_avg + 2)}{r}:{L(c_avg + 3)}{r}"])
+
+
+FILL_TOTAL = PatternFill("solid", fgColor="DCE6F1")
+FILL_CHECK = PatternFill("solid", fgColor="F2F2F2")
+
+
+def _reserve_checks(ws, r: int, specs: list[dict], ncols: int) -> tuple[dict[str, int], int]:
+    """The heading and one row per reconciliation check, under the headline figures. Their formulas are
+    written once every row they read has a position (`_write_checks`)."""
+    from .seglayout import CHECK_HEAD
+    for i in range(1, ncols + 1):
+        ws.cell(r, i).fill = FILL_CHECK
+    ws.cell(r, 3, CHECK_HEAD).font = TD_B
+    r += 1
+    rows: dict[str, int] = {}
+    for sp in specs:
+        rows[sp["key"]] = r
+        ws.cell(r, 3, sp["label"]).font = TD_B if sp["kind"] != "sum" else TD
+        ws.cell(r, 4, sp["unit"]).font = TD
+        for i in range(1, ncols + 1):
+            ws.cell(r, i).border = BOX
+            if sp["kind"] != "sum":
+                ws.cell(r, i).fill = FILL_CHECK
+        r += 1
+    return rows, r
+
+
+def _month_cols(lay: dict, current: bool) -> list[int]:
+    """The month columns of the sheet: last year's block, then the recent block (with or without this month)."""
+    n = lay["n"]
+    return list(range(lay["c_yag"], lay["c_yag"] + n)) + list(range(lay["c_rec"], lay["c_rec"] + n - (0 if current else 1)))
+
+
+def _balance_history(ws, arow: dict[int, int], lay: dict, cfg: dict, ref) -> None:
+    """The balancing segment in the earlier months too: gross GMV, transactions and MTU are the platform less the
+    other segments, its cancellation and AOV follow, so the checks hold in every column. A column is
+    left as it was unless every figure the formula reads is there."""
+    bal = cfg.get("balancing_segment")
+    segs = cfg.get("segments") or {}
+    mt = cfg.get("metrics") or {}
+    if ref is None or bal not in segs:
+        return
+    sp = {sk: {k: ref.row_to_par.get(r) for k, r in sv.items() if isinstance(r, int)} for sk, sv in segs.items()}
+    oth = [sk for sk in segs if sk != bal]
+    b = sp[bal]
+    L = get_column_letter
+
+    for c in _month_cols(lay, current=False):
+        cl = L(c)
+        ref_ = lambda p: f"{cl}{arow[p]}"
+        ok = lambda *ps: all(p is not None and p in arow and ws[ref_(p)].value is not None for p in ps)
+        for key, plat in (("gross_gmv", mt.get("gross_gmv")), ("transactions", mt.get("gross_transactions")),
+                          ("users", mt.get("mtu"))):
+            ps = [sp[s].get(key) for s in oth]
+            if b.get(key) in arow and ok(plat, *ps):
+                ws[ref_(b[key])].value = f"={ref_(plat)}-" + "-".join(ref_(p) for p in ps)
+        if b.get("cancellation") in arow and ok(b.get("shipped_gmv"), b.get("gross_gmv")):
+            ws[ref_(b["cancellation"])].value = f"=1-{ref_(b['shipped_gmv'])}/{ref_(b['gross_gmv'])}"
+        if b.get("aov") in arow and ok(b.get("gross_gmv"), b.get("transactions")):
+            ws[ref_(b["aov"])].value = f"={ref_(b['gross_gmv'])}*10/{ref_(b['transactions'])}"
+
+
+def _rebalance_own_history(ws, arow: dict[int, int], lay: dict, cfg: dict, ref, col: str) -> None:
+    """Tata CLiQ, Snapdeal: an earlier month whose categories do not add up to the platform (the platform headline was
+    revised after the categories were set, so Snapdeal's Oct'26 shares came to 86.8%) is given the current month's
+    formulas: category GMV = share x shipped GMV, the largest share = 1 - the rest, the largest category's gross GMV
+    = the platform's less the others, parents = the sum of their parts. A month that already ties is left alone."""
+    from openpyxl.formula.translate import Translator
+    from ..engine import ownmodel
+    pairs = own_share_pairs(ref, cfg)
+    m = ownmodel.build(ref) if ref is not None else None
+    mt = cfg.get("metrics") or {}
+    if not pairs or m is None or mt.get("shipped_gmv") not in arow or mt.get("gross_gmv") not in arow:
+        return
+    r2p = _row_to_par(ref)
+    L = get_column_letter
+    num = lambda c, p: (lambda v: v if isinstance(v, (int, float)) else None)(ws.cell(arow[p], c).value) if p in arow else None
+    l1 = [r2p[r] for r in m.l1_rows if r in r2p and r2p[r] in arow]
+    gr = [r2p[r] for r in m.gross_rows if r in r2p and r2p[r] in arow]
+    shares = [s for _r, _g, s, _t in pairs if s in arow]
+    fix: set[int] = set(l1) | set(gr) | set(shares)
+    fix |= {g for _r, g, _s, _t in pairs if g in arow}
+    for p_, ks in m.groups:                                  # parents and the rows beneath them
+        for r in [p_] + list(ks):
+            if r in r2p and r2p[r] in arow:
+                fix.add(r2p[r])
+    _h, crows = ownmodel.block(ref, "category cancellation")
+    fix |= {r2p[r] for r in crows if r in r2p and r2p[r] in arow}
+    cur = ws[f"{col}{arow[mt['shipped_gmv']]}"].column
+    for c in _month_cols(lay, current=False):
+        S, G = num(c, mt["shipped_gmv"]), num(c, mt["gross_gmv"])
+        if not S or not G:
+            continue
+        ss = [num(c, p) for p in l1]
+        gs = [num(c, p) for p in gr]
+        sh = [num(c, p) for p in shares]
+        gaps = []
+        if None not in ss:
+            gaps.append(abs(sum(ss) / S - 1))
+        if None not in gs:
+            gaps.append(abs(sum(gs) / G - 1))
+        if None not in sh:
+            gaps.append(abs(sum(sh) - 1))
+        if not gaps or max(gaps) <= 0.003:
+            continue
+        for p in fix:
+            src = ws.cell(arow[p], cur).value
+            if isinstance(src, str) and src.startswith("="):
+                ws.cell(arow[p], c).value = Translator(src, origin=f"{L(cur)}{arow[p]}").translate_formula(f"{L(c)}{arow[p]}")
+
+
+def _write_checks(ws, rows: dict[str, int], specs: list[dict], arow: dict[int, int], lay: dict, cfg: dict) -> None:
+    """The reconciliation formulas in every month column, blank where a figure they read is missing, and red / green
+    colouring on the check rows."""
+    from openpyxl.formatting.rule import FormulaRule
+    L = get_column_letter
+    cols = _month_cols(lay, current=True)
+    for sp in specs:
+        r = rows.get(sp["key"])
+        if r is None:
+            continue
+        for c in cols:
+            cl = L(c)
+            at = lambda p: f"{cl}{arow[p]}"
+            f = None
+            if sp["kind"] == "sum":
+                ps = [p for p in sp["pars"] if p in arow]
+                if ps:
+                    f = f'=IF(COUNT({",".join(at(p) for p in ps)})={len(ps)},{"+".join(at(p) for p in ps)},"")'
+            elif sp["kind"] == "diff":
+                if sp["plat"] in arow:
+                    s = f"{cl}{rows[sp['of']]}"
+                    f = f'=IF(AND(ISNUMBER({s}),ISNUMBER({at(sp["plat"])})),{s}-{at(sp["plat"])},"")'
+            elif sp["kind"] == "one":
+                s = f"{cl}{rows[sp['of']]}"
+                f = f'=IF(ISNUMBER({s}),{s}-1,"")'
+            elif sp["kind"] == "canc" and sp["plat"] in arow:
+                sg, ss = f"{cl}{rows['g_sum']}", f"{cl}{rows['s_sum']}"
+                f = (f'=IF(AND(ISNUMBER({ss}),ISNUMBER({sg}),ISNUMBER({at(sp["plat"])})),'
+                     f'IF({sg}=0,"",(1-{ss}/{sg})-{at(sp["plat"])}),"")')
+            if f:
+                cell = ws.cell(r, c, f)
+                cell.number_format = sp["fmt"]
+                cell.font = TD_B if sp["kind"] != "sum" else TD
+        if sp["kind"] != "sum":
+            tol = 0.0005 if sp["unit"] == "%" else 0.005       # 0.05 pp for a share; 0.005 Cr / Mn for a GMV or count
+            for c0, c1 in ((lay["c_yag"], lay["c_yag"] + lay["n"] - 1), (lay["c_rec"], lay["c_rec"] + lay["n"] - 1)):
+                a = f"{L(c0)}{r}"
+                ws.conditional_formatting.add(f"{a}:{L(c1)}{r}", FormulaRule(
+                    formula=[f"AND(ISNUMBER({a}),ABS({a})>{tol})"], font=Font(color="9C0006", bold=True),
+                    fill=PatternFill("solid", bgColor="FFC7CE")))
+                ws.conditional_formatting.add(f"{a}:{L(c1)}{r}", FormulaRule(
+                    formula=[f"AND(ISNUMBER({a}),ABS({a})<={tol})"], font=Font(color="006100", bold=True),
+                    fill=PatternFill("solid", bgColor="C6EFCE")))
+
+
+def _style_segments(ws, arow: dict[int, int], block_q: dict[int, str], cfg: dict, ref, ncols: int) -> None:
+    """A segment's own rows are bold and shaded across the whole row, its sub-categories sit beneath it indented
+    (bold for the middle tier, italic for the one under that), so the hierarchy reads at a glance."""
+    from .seglayout import row_styles, seg_pars
+    st = row_styles(ref, cfg)
+    sp = seg_pars(ref, cfg)
+    fashion_ship = block_q.get(sp.get(cfg.get("balancing_segment"), {}).get("shipped_gmv"))
+    has_total = {q for p, q in block_q.items() if p in st["total"]}
+    for p, r in arow.items():
+        if p in st["total"]:
+            depth = 0
+        elif p in st["bold"]:
+            depth = 1
+        elif p in st["italic"] or p in st["indent2"]:
+            depth = 2
+        elif block_q.get(p) == fashion_ship and fashion_ship:
+            depth = 3
+        elif block_q.get(p) in has_total:
+            depth = 1
+        else:
+            continue
+        bold = p in st["total"] or p in st["bold"]
+        italic = p in st["italic"]
+        for i in range(1, ncols + 1):
+            c = ws.cell(r, i)
+            f = c.font
+            c.font = Font(name=f.name, size=f.sz, bold=bold or bool(f.b), italic=italic or bool(f.i),
+                          color=f.color)
+            if p in st["total"]:
+                c.fill = FILL_TOTAL
+        a = ws.cell(r, 3).alignment
+        ws.cell(r, 3).alignment = Alignment(horizontal=a.horizontal, vertical=a.vertical, indent=depth)
 
 
 def write_analysis_workbook(path: str | Path, ctx: dict[str, Any], n_months: int = 5) -> Path:
@@ -1605,6 +1966,11 @@ def write_analysis_workbook(path: str | Path, ctx: dict[str, Any], n_months: int
     curv: dict[int, Any] = {}                    # par_id -> this month's figure, for the formulas
     grp_rows: list[int] = []                     # section banner rows, shaded across the period blocks too
     cur_col = L(c_rec + n - 1)
+    from . import seglayout as _sl
+    seg_on = _sl.active(cfg)
+    check_specs = _sl.check_specs(ref, cfg) if seg_on else (_sl.own_check_specs(ref, cfg) or _sl.tree_check_specs(ref, cfg))
+    check_rows: dict[str, int] | None = None
+    block_q: dict[int, str] = {}                 # par_id -> the heading its row sits under
     for t, sec in analysis_template(ref, est, cfg):
         if sec == "Not available this month":
             continue
@@ -1624,6 +1990,8 @@ def write_analysis_workbook(path: str | Path, ctx: dict[str, Any], n_months: int
             grp_rows.append(r)
             r += 1
         q = (t.parent_question or "").strip()
+        if check_specs and check_rows is None and sec == "Key metrics" and q:
+            check_rows, r = _reserve_checks(ws, r, check_specs, len(heads))      # under the headline figures
         if q and q != last_q:
             last_q = q
             ws.cell(r, 3, q).font = TD_B
@@ -1631,11 +1999,20 @@ def write_analysis_workbook(path: str | Path, ctx: dict[str, Any], n_months: int
         sno += 1
         arow[t.par_id] = r
         curv[t.par_id] = cur
+        block_q[t.par_id] = q
         _analysis_row(ws, r, sno, t, hist, yhist, cur, v, lay, rel_rngs, pp_rngs)
         r += 1
 
     add_growth_colours(ws, rel_rngs, pp_rngs)
     _link_formulas(ws, arow, cur_col, curv, cfg, month, ref)
+    if seg_on:
+        _balance_history(ws, arow, lay, cfg, ref)
+    elif check_specs:
+        _rebalance_own_history(ws, arow, lay, cfg, ref, cur_col)
+    if check_specs:
+        _write_checks(ws, check_rows or {}, check_specs, arow, lay, cfg)
+    if seg_on:
+        _style_segments(ws, arow, block_q, cfg, ref, len(heads))
     add_deviation_sheets(wb, ctx)
     months_, col_of, layout = _history_sheets(wb, ref, est, cfg, month)
     _period_sheets(wb, cfg, month, months_, col_of, layout)

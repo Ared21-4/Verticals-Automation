@@ -71,6 +71,12 @@
     "m3_retention": 458,
     "mtu_mom_helper": 435
   },
+  "balancing_segment": "fashion",
+  "layout": {
+    "bold": [554, 559, 562],
+    "italic": [1537, 1542, 1547, 1550],
+    "indent2": [1551]
+  },
   "segments": {
     "fashion": {
       "gross_gmv": 40,

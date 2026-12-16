@@ -439,6 +439,8 @@ def rebuild_output(analysis_path: str | Path, out_root: str | Path = "outputs",
         cur, o = d["cur"], orig.get(par)
         if cur is None and d.get("cur_formula") and o is not None and o["value"] is not None:
             cur, uncached = o["value"], uncached + 1         # a formula with no stored result: keep the run's figure
+        elif cur is None and par == (cfg.get("metrics") or {}).get("asp") and o is not None and o["value"] is not None:
+            cur, uncached = o["value"], uncached + 1         # platform ASP left blank (older files): never drop it, keep the run's
         if cur is None:
             cleared += o is not None and o["value"] is not None
             continue

@@ -275,6 +275,29 @@ festive-timing driver is claimed once, by the calendar lever. When the call's
 category YoY later attributes the same weakness to the same cause, the engine
 records that the driver is already claimed and applies no second adjustment.
 
+### Sale-event uplift
+
+In the festive seasonality mode, a GMV estimated from history alone is lifted by the strongest sale-month
+lift seen in the last 24 months (the month's figure against the mean of the three before it). A month
+that follows a sale (Black Friday, Diwali, EOSS) is therefore not projected flat from a quiet base.
+Every use is recorded as a `SALE_UPLIFT_APPLIED` finding.
+
+### Category balance (Myntra)
+
+BPC and Home & Furniture each carry their own cancellation (their last reported figure). Fashion is the
+balancing category (`balancing_segment` in the player config): its gross GMV, gross transactions and
+MTU are the platform figure less the other two, its cancellation is 1 - shipped / gross, its AOV is
+gross GMV x 10 / transactions and its basket is AOV / ASP. The three categories therefore add up to the
+platform on gross GMV, shipped GMV, gross transactions and MTU. MTU is treated as additive, as the
+sheet is laid out; in practice users overlap across categories.
+
+The Analysis sheet lists the segment total first with its sub-categories beneath it (BPC, Home &
+Furniture, Fashion), and carries a block of reconciliation checks under the headline figures: the sum
+of the categories and its difference from the platform, for gross GMV, shipped GMV, cancellation, gross
+transactions and MTU. They are formulas in every month column and show green at 0, red otherwise. The
+earlier months' Fashion figures on the Analysis are the same balance, so the checks hold in every
+column; they therefore differ from the reference sheet's own Fashion history.
+
 ---
 
 ## 5. Methodology change against the reference workbook

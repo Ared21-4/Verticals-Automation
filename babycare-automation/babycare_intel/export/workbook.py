@@ -1233,7 +1233,73 @@ def _link_formulas(ws, arow: dict[int, int], col: str, curv: dict[int, Any], cfg
               (7808, 476), (7809, 477), (7810, 478), (7811, 245), (7812, 246)):
             if have(src):
                 put(tgt, f"={cell(src)}", val(src))
+        _link_babycare_webform(ws, arow, col, val, have, put, cell)
     return len(linked)
+
+
+def _link_babycare_webform(ws, arow, col, val, have, put, cell) -> None:
+    """Fashion and Babycare gross transactions and MTU, as the Revised Babycare sheet (rows 59-84) defines them.
+
+    The sheet carries Kids Fashion AOV and frequency month to month: AOV moves with the Kids Fashion ASP and
+    the frequency with the platform frequency. Unrolled, each is last month's published figure scaled by
+    ratios of rows the Analysis already holds, so the formulas point at this and last month's columns only:
+      Fashion transactions = last month's x (gross GMV share ratio) x (last month's ASP / this month's ASP)
+      Fashion MTU          = Fashion transactions / (Fashion frequency), frequency = last month's x platform ratio
+      Babycare transactions = Babycare gross GMV x 10 / Babycare AOV, AOV = (AOV - share x Kids Fashion AOV) / (1 - share)
+      Babycare MTU          = Babycare transactions / platform frequency
+    Platform frequency = gross GMV x 10 / AOV / MTU, held at last month's when it would fall under one order.
+    Each is written only where it reproduces the figure already in the cell.
+    """
+    from openpyxl.utils import column_index_from_string as ci, get_column_letter as gl
+    pc = gl(ci(col) - 1)
+    need = (241, 240, 238, 7711, 3140, 4254, 3616)
+    if not all(p in arow for p in need):
+        return
+    us = (7722, 7723, 7724, 7725)                    # Babycare ASP = Babycare shipped GMV / its units
+    if 7805 in arow and all(p in arow and have(p) for p in (7804,) + us) and sum(val(p) for p in us):
+        put(7805, f"={cell(7804)}/(" + "+".join(cell(p) for p in us) + ")*10^4", val(7804) / sum(val(p) for p in us) * 1e4)
+
+    def num(c, p):
+        v = ws[f"{c}{arow[p]}"].value
+        return v if isinstance(v, (int, float)) else None
+
+    g, a, m, sh, asp = (val(p) for p in (241, 240, 238, 7711, 3140))
+    if None in (g, a, m, sh, asp) or 0 in (a, m, asp, sh):
+        return
+    pg, pa, pm = (num(pc, p) for p in (241, 240, 238))              # last month's own frequency, for the one-order floor
+    if None in (pg, pa, pm) or 0 in (pa, pm):
+        return
+    f_now = f"({cell(241)}*10/{cell(240)}/{cell(238)})"
+    f_prev = f"({pc}{arow[241]}*10/{pc}{arow[240]}/{pc}{arow[238]})"
+    freq_x = f"IF(AND({f_now}<1,{f_prev}>=1),{f_prev},{f_now})"
+    fv, pfv = g * 10 / a / m, pg * 10 / pa / pm
+    freq = pfv if (fv < 1 and pfv >= 1) else fv
+    # The chain starts at the nearest earlier column whose figures reproduce this month's: the sheet's last month with
+    # its helper rows, or last month where that is what the run used.
+    for k in range(1, 7):
+        ac = gl(ci(col) - k)
+        if ci(col) - k < 5:
+            break
+        ag, aa, am, ash, aasp, at, amt = (num(ac, p) for p in (241, 240, 238, 7711, 3140, 4254, 3616))
+        if None in (ag, aa, am, ash, aasp, at, amt) or 0 in (ag, aa, am, ash, aasp, at, amt):
+            continue
+        acell = lambda p: f"{ac}{arow[p]}"
+        t_f = at * (sh * g) / (ash * ag) * (aasp / asp)              # Fashion transactions
+        if not put(4254, f"={acell(4254)}*({cell(7711)}*{cell(241)})/({acell(7711)}*{acell(241)})*({acell(3140)}/{cell(3140)})", t_f):
+            continue
+        fa = ag * 10 / aa / am
+        f_a = f"({acell(241)}*10/{acell(240)}/{acell(238)})"
+        kf_freq = (at / amt) * freq / fa                             # Fashion MTU = transactions / Kids Fashion frequency
+        put(3616, f"={cell(4254)}/(({acell(4254)}/{acell(3616)})*{freq_x}/{f_a})", val(4254) / kf_freq)
+        break
+    if 7801 in arow and have(7801) and have(4254) and val(4254):
+        kf_aov = sh * g * 10 / val(4254)
+        if sh < 1 and (a - sh * kf_aov):
+            bc_aov = (a - sh * kf_aov) / (1 - sh)
+            put(7801, f"={cell(241)}*(1-{cell(7711)})*10/(({cell(240)}-{cell(7711)}*({cell(7711)}*{cell(241)}*10/{cell(4254)}))/(1-{cell(7711)}))",
+                g * (1 - sh) * 10 / bc_aov)
+            if 7802 in arow and have(7802) and have(7801):
+                put(7802, f"={cell(7801)}/{freq_x}", val(7801) / freq)
 
 
 def _analysis_row(ws, r, sno, t, hist, yhist, cur, v, lay, rel_rngs, pp_rngs) -> None:
@@ -1291,6 +1357,96 @@ def _analysis_row(ws, r, sno, t, hist, yhist, cur, v, lay, rel_rngs, pp_rngs) ->
     (pp_rngs if pct else rel_rngs).extend([
         f"{L(c_mom)}{r}:{L(c_mom + n - 2)}{r}", f"{L(c_yoy)}{r}:{L(c_yoy + n - 1)}{r}",
         f"{L(c_avg + 2)}{r}:{L(c_avg + 3)}{r}"])
+
+
+# ================================================================== reconciliation checks
+
+FILL_CHECK = PatternFill("solid", fgColor="F2F2F2")
+CHECK_HEAD = "Reconciliation checks - the categories against the platform (all should be 0)"
+
+
+def check_specs(cfg: dict) -> list[dict]:
+    """Rows under the headline figures that prove the category split ties to the platform: the category shipped GMV
+    adds up to the platform's, and the category shares add up to 100%. Built from the category tree in the config."""
+    tree = cfg.get("category_tree") or {}
+    mt = cfg.get("metrics") or {}
+    leaves = tree.get("leaves") or []
+    gp = [lf["gmv"] for lf in leaves if lf.get("gmv") is not None]
+    sp = [lf["share"] for lf in leaves if lf.get("share") is not None]
+    specs: list[dict] = []
+    if gp and mt.get("shipped_gmv") is not None:
+        specs += [
+            dict(key="s_sum", label="Sum of category Shipped GMV (INR Cr)", unit="INR Cr", fmt="#,##0.00", kind="sum", pars=gp),
+            dict(key="s_chk", label="Check: category Shipped GMV less platform Shipped GMV", unit="INR Cr", fmt="0.000",
+                 kind="diff", of="s_sum", plat=mt["shipped_gmv"])]
+    if sp:
+        specs += [
+            dict(key="p_sum", label="Sum of category shares of shipped GMV (%)", unit="%", fmt="0.00%", kind="sum", pars=sp),
+            dict(key="p_chk", label="Check: category shares less 100%", unit="%", fmt="0.000%", kind="one", of="p_sum")]
+    return specs
+
+
+def _reserve_checks(ws, r: int, specs: list[dict], ncols: int) -> tuple[dict[str, int], int]:
+    """The heading and one row per check; the formulas are written once every row they read has a position."""
+    for i in range(1, ncols + 1):
+        ws.cell(r, i).fill = FILL_CHECK
+    ws.cell(r, 3, CHECK_HEAD).font = TD_B
+    r += 1
+    rows: dict[str, int] = {}
+    for sp in specs:
+        rows[sp["key"]] = r
+        ws.cell(r, 3, sp["label"]).font = TD_B if sp["kind"] != "sum" else TD
+        ws.cell(r, 4, sp["unit"]).font = TD
+        for i in range(1, ncols + 1):
+            ws.cell(r, i).border = BOX
+            if sp["kind"] != "sum":
+                ws.cell(r, i).fill = FILL_CHECK
+        r += 1
+    return rows, r
+
+
+def _month_cols(lay: dict) -> list[int]:
+    n = lay["n"]
+    return list(range(lay["c_yag"], lay["c_yag"] + n)) + list(range(lay["c_rec"], lay["c_rec"] + n))
+
+
+def _write_checks(ws, rows: dict[str, int], specs: list[dict], arow: dict[int, int], lay: dict) -> None:
+    """The check formulas in every month column (blank where a figure they read is missing), coloured red / green."""
+    from openpyxl.formatting.rule import FormulaRule
+    L = get_column_letter
+    for sp in specs:
+        r = rows.get(sp["key"])
+        if r is None:
+            continue
+        for c in _month_cols(lay):
+            cl = L(c)
+            at = lambda p: f"{cl}{arow[p]}"
+            f = None
+            if sp["kind"] == "sum":
+                ps = [p for p in sp["pars"] if p in arow]
+                if ps:
+                    f = f'=IF(COUNT({",".join(at(p) for p in ps)})={len(ps)},{"+".join(at(p) for p in ps)},"")'
+            elif sp["kind"] == "diff" and sp["plat"] in arow:
+                s = f"{cl}{rows[sp['of']]}"
+                f = f'=IF(AND(ISNUMBER({s}),ISNUMBER({at(sp["plat"])})),{s}-{at(sp["plat"])},"")'
+            elif sp["kind"] == "one":
+                s = f"{cl}{rows[sp['of']]}"
+                f = f'=IF(ISNUMBER({s}),{s}-1,"")'
+            if f:
+                cell = ws.cell(r, c, f)
+                cell.number_format = sp["fmt"]
+                cell.font = TD_B if sp["kind"] != "sum" else TD
+        if sp["kind"] != "sum":
+            tol = 0.0005 if sp["unit"] == "%" else 0.005       # 0.05 pp for a share; 0.005 Cr for a GMV
+            for c0, c1 in ((lay["c_yag"], lay["c_yag"] + lay["n"] - 1), (lay["c_rec"], lay["c_rec"] + lay["n"] - 1)):
+                a = f"{L(c0)}{r}"
+                ws.conditional_formatting.add(f"{a}:{L(c1)}{r}", FormulaRule(
+                    formula=[f"AND(ISNUMBER({a}),ABS({a})>{tol})"], font=Font(color="9C0006", bold=True),
+                    fill=PatternFill("solid", bgColor="FFC7CE")))
+                ws.conditional_formatting.add(f"{a}:{L(c1)}{r}", FormulaRule(
+                    formula=[f"AND(ISNUMBER({a}),ABS({a})<={tol})"], font=Font(color="006100", bold=True),
+                    fill=PatternFill("solid", bgColor="C6EFCE")))
+
 
 
 def write_analysis_workbook(path: str | Path, ctx: dict[str, Any], n_months: int = 5) -> Path:
@@ -1361,6 +1517,8 @@ def write_analysis_workbook(path: str | Path, ctx: dict[str, Any], n_months: int
     curv: dict[int, Any] = {}                    # par_id -> this month's figure, for the formulas
     grp_rows: list[int] = []                     # section banner rows, shaded across the period blocks too
     cur_col = L(c_rec + n - 1)
+    specs = check_specs(cfg)
+    check_rows: dict[str, int] | None = None
     for t, sec in analysis_template(ref, est, cfg):
         if sec == "Not available this month":
             continue
@@ -1380,6 +1538,8 @@ def write_analysis_workbook(path: str | Path, ctx: dict[str, Any], n_months: int
             grp_rows.append(r)
             r += 1
         q = (t.parent_question or "").strip()
+        if specs and check_rows is None and sec == "Key metrics" and q:
+            check_rows, r = _reserve_checks(ws, r, specs, len(heads))      # under the headline figures
         if q and q != last_q:
             last_q = q
             ws.cell(r, 3, q).font = TD_B
@@ -1392,6 +1552,8 @@ def write_analysis_workbook(path: str | Path, ctx: dict[str, Any], n_months: int
 
     add_growth_colours(ws, rel_rngs, pp_rngs)
     _link_formulas(ws, arow, cur_col, curv, cfg, month)
+    if specs:
+        _write_checks(ws, check_rows or {}, specs, arow, lay)
     add_deviation_sheets(wb, ctx)
     months_, col_of, layout = _history_sheets(wb, ref, est, cfg, month)
     _period_sheets(wb, cfg, month, months_, col_of, layout)

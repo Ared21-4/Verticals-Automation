@@ -213,6 +213,24 @@ class Estimator:
         v = self._estimate_row(row, label, "INR Cr", clip_tolerance=0.35, strength=strength)
         if v.is_null:
             return v
+        if self.seasonality_mode == "festive":
+            # The player's own strongest sale month: the biggest jump of any month in the last 24 over its
+            # prior three-month mean. Applied on top of the estimate and labelled as an assumption.
+            best, best_m = None, None
+            for m in sorted(s)[-24:]:
+                base, n = est.trailing_mean(s, m, 3)
+                if base and n >= 3 and s[m] / base > (best or 0):
+                    best, best_m = s[m] / base, m
+            if best and best > 1.0:
+                v.value = v.value * best
+                v.with_note(f"Sale uplift x{best:.2f} applied: the player's strongest past sale month "
+                            f"({month_label(best_m)}) ran {best - 1:.0%} over its prior three-month mean. "
+                            "Assumption, not a reported figure.")
+                self.out.finding(
+                    "SALE_UPLIFT_APPLIED", Severity.INFO,
+                    f"{label} raised by {best - 1:.0%} for a sale event (basis {month_label(best_m)}).",
+                    "Festive uplift was selected. The factor comes from this player's own history.",
+                    metric=label)
         flat = est.seasonal_naive(s, self.month, clip_tolerance=0.35, apply_seasonal=False)
         full = est.seasonal_naive(s, self.month, clip_tolerance=0.35, seasonal_strength=1.0,
                                   apply_seasonal=self.apply_seasonal)
@@ -286,9 +304,11 @@ class Estimator:
         self._step_generic_tree()
         self._step_babycare_derived()
         self._step_template_fill()
+        self._step_known_splits()
         self._step_babycare_post()
         self._step_sheet_rollups()
         self._step_mirrors()
+        self._step_pct_bounds()
         self._step_identities()
         self._step_call_corroboration()
         self._step_history_base_check()
@@ -1718,6 +1738,7 @@ class Estimator:
         est_share: dict[int, Value] = {}
         if use_mis:
             total = self.gm.category_total_cr
+            missing: list[int] = []
             for p in share_pars:
                 c = mis_cats.get(p)
                 if c is not None and c.gmv_cr:
@@ -1727,7 +1748,38 @@ class Estimator:
                         method=f"MIS category GMV {c.gmv_cr:,.2f} Cr / MIS category total "
                                f"{total:,.2f} Cr", confidence=Confidence.HIGH)
                 else:
-                    est_share[p] = null("%", "not supplied in the MIS (blank or zero)")
+                    missing.append(p)
+            # A category the MIS leaves blank or at zero is not a category that stopped selling: a platform does not
+            # drop a part of its mix in a month. Where the sheet has a history for it, it keeps a share estimated from
+            # that history, and the reported categories are scaled to leave room for it (otherwise its share would be
+            # spread across the others and the category would vanish from the output).
+            kept: dict[int, Value] = {}
+            for p in missing:
+                row = self._par_row(p)
+                if row != ABSENT_ROW and (self._prior(row) or 0) > 0:
+                    v = self._estimate_row(row, f"category share {p}", "%", clip_tolerance=0.30)
+                    if v.value:
+                        kept[p] = v
+            held = sum(v.value for v in kept.values())
+            if kept and 0 < held < 0.5:
+                for p, v in list(est_share.items()):
+                    est_share[p] = Value(v.value * (1 - held), v.provenance, "%", source=v.source,
+                                         method=f"{v.method}, scaled by {1 - held:.4f} to leave room for the "
+                                                "categories the MIS left blank", confidence=v.confidence)
+                for p, v in kept.items():
+                    est_share[p] = Value(v.value, Provenance.ESTIMATED, "%", source=v.source,
+                                         method=f"{v.method}; the MIS has this category blank or zero, so it is "
+                                                "estimated from its history instead", confidence=Confidence.LOW)
+                    missing.remove(p)
+                self.out.finding(
+                    "MIS_CATEGORY_BLANK_KEPT", Severity.WARNING,
+                    f"{len(kept)} categor{'y' if len(kept) == 1 else 'ies'} blank or zero in the MIS kept from history.",
+                    f"The MIS reports no GMV for {len(kept)} categor{'y' if len(kept) == 1 else 'ies'} that had a share "
+                    f"last month ({held:.1%} of GMV in this estimate). They are estimated from history so they stay in "
+                    "the output and the parts add up; supply the MIS figure to replace the estimate.")
+            for p in missing:
+                est_share[p] = null("%", "not supplied in the MIS (blank or zero)")
+            for p in share_pars:
                 if self._par_row(p) != ABSENT_ROW:
                     self.out.set(self._par_row(p), est_share[p])
                     if est_share[p].is_null:
@@ -1747,6 +1799,9 @@ class Estimator:
                                "the reported and expert figures", confidence=v.confidence)
             prior_sum = sum(self._prior(self._par_row(p)) or 0.0 for p in share_pars)
             cur_sum = sum(v.value for v in est_share.values() if v.value is not None)
+            prior_sum = min(prior_sum, 1.0)          # categories cannot cover more than the whole (a stored month summed to 103%)
+            if 0.97 <= prior_sum < 1.0:
+                prior_sum = 1.0                      # a sliver under 100% is the sheet's rounding / an unlisted line, not a mix to carry forward
             k = (prior_sum / cur_sum) if cur_sum > 0 and prior_sum > 0 else 1.0
             for p, v in est_share.items():
                 if v.value is None:
@@ -1780,12 +1835,13 @@ class Estimator:
                 continue
             g = sh.value * shipped
             gmv[lf["gmv"]] = g
+            from_mis = use_mis and sh.provenance != Provenance.ESTIMATED
             self._put_par(lf["gmv"], Value(
-                g, Provenance.DERIVED if use_mis else Provenance.ESTIMATED, "INR Cr",
+                g, Provenance.DERIVED if from_mis else Provenance.ESTIMATED, "INR Cr",
                 source=sh.source,
-                method=("category GMV = MIS category share x platform shipped GMV" if use_mis
+                method=("category GMV = MIS category share x platform shipped GMV" if from_mis
                         else "category GMV = estimated category share x platform shipped GMV"),
-                confidence=Confidence.MEDIUM if use_mis else Confidence.LOW))
+                confidence=Confidence.MEDIUM if from_mis else Confidence.LOW))
             mc = mis_cats.get(lf["share"])
             asp = None
             if mc is not None and mc.asp:
@@ -2148,15 +2204,44 @@ class Estimator:
         gross, aov, canc = pv(241), pv(240), pv(242)
         mtu, txn = pv(238), pv(7700)
         share_kf, asp_kf = pv(7711), pv(3140)
-        asp_kf_prev, kf_aov_prev = prior(3140), prior(7731)
-        kf_freq_prev, freq_prev = prior(7732), prior(7733)
+        # The sheet carries Kids Fashion AOV and frequency month to month (AOV moves with the Kids Fashion ASP, the
+        # frequency with the platform frequency), so each figure is the latest month that holds those helper rows
+        # scaled by the ratios since. Unrolled it equals the sheet's own formulas month by month. A month the
+        # sheet does not reach carries no helper rows (an analyst-edited month holds only the published figures),
+        # so the chain starts from the last month that does, and the months after it follow from their inputs.
+        def anchor():
+            r31, r32, r33 = (self.ref.par_to_row.get(p) for p in (7731, 7732, 7733))
+            if not (r31 and r32 and r33):
+                return None
+            for m in sorted((m for m in self.ref.months if m < self.month), reverse=True):
+                if all(self.ref.value(r, m) is not None for r in (r31, r32, r33)):
+                    return m
+            return None
+
+        am = anchor()
+        if am is not None:
+            va = lambda par: self.ref.value(self.ref.par_to_row[par], am)
+            asp_kf_prev, kf_aov_prev = va(3140), va(7731)
+            kf_freq_prev, freq_prev = va(7732), va(7733)
+        else:                                  # no helper rows at all: rebuild them from last month's published figures
+            asp_kf_prev = prior(3140)
+            p_gross, p_aovp, p_mtu = prior(241), prior(240), prior(238)
+            p_share, p_fgt, p_fmtu = prior(7711), prior(4254), prior(3616)
+            kf_aov_prev = p_share * p_gross * 10 / p_fgt if None not in (p_share, p_gross, p_fgt) and p_fgt else None
+            kf_freq_prev = p_fgt / p_fmtu if None not in (p_fgt, p_fmtu) and p_fmtu else None
+            freq_prev = (p_gross * 10 / p_aovp / p_mtu
+                         if None not in (p_gross, p_aovp, p_mtu) and p_aovp and p_mtu else None)
+        # the one-order floor compares with last month's own frequency
+        q_gross, q_aov, q_mtu = prior(241), prior(240), prior(238)
+        freq_last = (q_gross * 10 / q_aov / q_mtu
+                     if None not in (q_gross, q_aov, q_mtu) and q_aov and q_mtu else prior(7733))
 
         gross_kf = share_kf * gross if None not in (share_kf, gross) else None
         kf_aov = (kf_aov_prev * asp_kf / asp_kf_prev
                   if None not in (kf_aov_prev, asp_kf, asp_kf_prev) and asp_kf_prev else None)
         freq = txn / mtu if txn is not None and mtu else None
-        if freq is not None and freq < 1.0 and freq_prev and freq_prev >= 1.0:   # a user places at least one order:
-            freq = freq_prev                                                      # hold last month's frequency
+        if freq is not None and freq < 1.0 and freq_last and freq_last >= 1.0:   # a user places at least one order:
+            freq = freq_last                                                      # hold last month's frequency
         kf_freq = (kf_freq_prev * freq / freq_prev
                    if None not in (kf_freq_prev, freq, freq_prev) and freq_prev else None)
 
@@ -2195,6 +2280,44 @@ class Estimator:
                                (7809, pv(477), "%"), (7810, pv(478), "%"),
                                (7811, pv(245), "%"), (7812, pv(246), "%")):
             put(par, src, unit, "Same as the platform figure: the Firstcry sheet applies it to Babycare unchanged")
+
+    def _step_known_splits(self) -> None:
+        """A split the sheets close with "= 1 - the rest" (Own / Marketplace, payment, tiers ...): its members are
+        estimated one by one, so they can miss 100% by a fraction (Nykaa Fashion: 100.31%). The last member present
+        takes what the others leave, where that is within a point of its own estimate."""
+        from ..export.workbook import KNOWN_SPLITS
+        groups = [list(g) for g in (self.cfg.get("split_groups") or {}).get("groups", [])] + [list(g) for g in KNOWN_SPLITS]
+        for g in groups:
+            vs = [(p, v) for p in g if (v := self.out.value_for_par(self.ref, p)) is not None
+                  and not v.is_null and v.value is not None and v.unit == "%"]
+            if len(vs) < 2:
+                continue
+            (tp, tv), others = vs[-1], vs[:-1]
+            left = 1.0 - sum(v.value for _p, v in others)
+            if tv.provenance.is_actual or not 0.0 <= left <= 1.0 or not 1e-9 < abs(left - tv.value) <= 0.01:
+                continue
+            self._put_par(tp, Value(left, Provenance.DERIVED, "%", source=tv.source,
+                                    method=f"1 - the other members of the split (the estimate was {tv.value:.2%})",
+                                    confidence=tv.confidence))
+
+
+    def _step_pct_bounds(self) -> None:
+        """A share that has only ever been between 0 and 100% in the history cannot be outside it this month. A
+        trend-and-season estimate can overshoot (Snapdeal's marketplace share came out at 108%); it is held to the
+        nearest bound and the change is noted."""
+        for row, v in list(self.out.rows.items()):
+            if v is None or v.is_null or v.value is None or v.unit != "%" or v.provenance.is_actual:
+                continue
+            if 0.0 <= v.value <= 1.0:
+                continue
+            h = [x for _m, x in self.ref.history(row, self.month, 12)]
+            if len(h) < 3 or not all(0.0 <= x <= 1.0 for x in h):
+                continue
+            was = v.value
+            v.uncalibrated = v.uncalibrated if v.uncalibrated is not None else was
+            v.value = min(max(was, 0.0), 1.0)
+            v.with_note(f"Held to {v.value:.0%}: the estimate was {was:.1%}, outside the 0-100% range of its history.")
+
 
     def _step_identities(self) -> None:
         P = self.P

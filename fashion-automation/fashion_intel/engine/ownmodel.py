@@ -51,6 +51,11 @@ class Model:
     groups: list[tuple[int, list[int]]] = field(default_factory=list)     # (parent row, parts): parent = sum of parts
     weighted: list[tuple[list[int], list[int], int, int]] = field(default_factory=list)   # SUMPRODUCT(P, W) = T x U
     checks: dict[int, Rel] = field(default_factory=dict)        # the sheet's own check / deviation rows
+    share_leaves: list[int] = field(default_factory=list)       # GMV rows the sheet makes as parent x share(s)
+    extra_shares: list[int] = field(default_factory=list)       # top-level categories with no leaves of their own
+    gross_rows: list[int] = field(default_factory=list)         # the category gross GMV rows
+    l1_rows: list[int] = field(default_factory=list)            # the top-level category shipped GMV rows
+    prev_rules: list[tuple[int, int]] = field(default_factory=list)   # (row, driver): row = last month's row x driver's growth
 
 
 def _translate(fm: str, col: str):
@@ -184,10 +189,42 @@ def build(ref) -> Model | None:
             m2 = re.fullmatch(rf"=\$?{col}\$(\d+)\*\$?([A-Z]{{1,3}})\$?\d+", fm)
             if m2 and m2.group(2) != col:
                 shares.setdefault(int(m2.group(1)), []).append(row)
+    # a row the sheet moves with another: =last month's self x (this month's driver / last month's driver)
+    from openpyxl.utils import column_index_from_string
+    pc = get_column_letter(column_index_from_string(col) - 1)
+    for row, fm in sorted(fmap.items()):
+        mm = re.fullmatch(rf"=\$?{pc}\$?(\d+)\*\(\$?{col}\$?(\d+)/\$?{pc}\$?(\d+)\)", fm or "")
+        if mm and int(mm.group(1)) == row and mm.group(2) == mm.group(3) and row >= FIRST_MODEL_ROW:
+            model.prev_rules.append((row, int(mm.group(2))))
+    # a category GMV the sheet makes as a parent's GMV x one or more shares held in other columns
+    for row, fm in sorted(fmap.items()):
+        name = str(ref.row_names.get(row, ""))
+        mm = re.fullmatch(rf"=\$?{col}\$?\d+((?:\*\$?[A-Z]{{1,3}}\$?\d+)+)", fm or "")
+        if (mm and row >= FIRST_MODEL_ROW and not _QA.search(name) and not _SKIP.search(name)
+                and all(x != col for x in re.findall(r"\$?([A-Z]{1,3})\$?\d+", mm.group(1)))
+                and "inr cr" in _header_text(ref, row)):
+            model.share_leaves.append(row)
     have = {p for p, _ks in model.groups}
     for p, ks in shares.items():
         if p not in have and "inr cr" in _header_text(ref, p):
             model.groups.append((p, sorted(ks)))
+    # the top-level categories the sheet adds up to the platform's shipped GMV (shipped = gross x (1 - cancellation)):
+    # those with nothing beneath them are categories in their own right, besides the share leaves above
+    _h, grows_ = block(ref, "category gross gmv")
+    nodes = set()
+    for p, ks in model.groups:
+        nodes.add(p)
+        rel = model.rels.get(p)
+        cp = re.fullmatch(rf"={c}(\d+)", rel.formula) if rel else None
+        if cp:
+            nodes.add(int(cp.group(1)))
+    model.gross_rows = list(grows_)
+    for r, rel in sorted(model.rels.items()):
+        mm = re.fullmatch(rf"={c}(\d+)\*\(1-{c}(\d+)\)", rel.formula)
+        if mm and int(mm.group(1)) in grows_:
+            model.l1_rows.append(r)
+        if mm and int(mm.group(1)) in grows_ and r not in nodes and r not in model.share_leaves:
+            model.extra_shares.append(r)
     # "=X-Y" checks on two ASPs: the input row takes the derived one
     for row, rel in list(model.checks.items()):
         m = re.fullmatch(rf"={c}(\d+)\s*-\s*{c}(\d+)", rel.formula)
@@ -282,6 +319,16 @@ def apply(eng, tol: float = 1e-9) -> int:
         g = {r: V.get(r) for r in grows}
         cn = {r: V.get(cr) for r, cr in zip(grows, crows)}
         live = [r for r in grows if g[r] and cn[r] is not None]
+        # Each category is estimated alone, so a small one can swing far from the platform (Home & Furniture -27% in
+        # a month the platform is -5%). Hold a category within 15% of last month's figure moved by the platform's
+        # own growth, then let the scaling below close the total to the platform.
+        pg_prev = ref.value(eng.P["gross_gmv"], eng.prior)
+        if pg_prev:
+            pg = gross / pg_prev
+            for r in live:
+                gp = ref.value(r, eng.prior)
+                if gp:
+                    g[r] = min(max(g[r], gp * pg * 0.85), gp * pg * 1.15)
         tot = sum(g[r] for r in live)
         if tot > 0 and 0.7 <= gross / tot <= 1.3:
             kg = gross / tot
@@ -314,6 +361,13 @@ def apply(eng, tol: float = 1e-9) -> int:
             if not step:
                 break
         return moved
+
+    for row, drv in model.prev_rules:            # last month's figure moved by its driver's growth, as the sheet does
+        a, b = ref.value(row, eng.prior), ref.value(drv, eng.prior)
+        cur = out.get(row)
+        if a and b and drv in V and not (cur is not None and cur.provenance.is_actual):
+            V[row] = a * V[drv] / b
+            touched.add(row)
 
     depth = {}
     kids_of = {p: ks for p, ks in model.groups}
@@ -363,9 +417,11 @@ def apply(eng, tol: float = 1e-9) -> int:
                             V[p] = min(V[p] * f, 1.0)
                             touched.add(p)
 
+    settle()          # the scaling above moves inputs, so every derived row (an alias of one, say) is recomputed from them
+
     from .itemblocks import item_blocks
     blk = item_blocks(ref)
-    scope = {ref.par_to_row[t.par_id] for t in ref.template if t.par_id in ref.par_to_row}
+    scope ={ref.par_to_row[t.par_id] for t in ref.template if t.par_id in ref.par_to_row}
     if blk:
         scope |= {e[k] for e in blk["entries"] for k in ("grow", "arow", "irow")} | {blk["total"]["row"]}
     n = 0
