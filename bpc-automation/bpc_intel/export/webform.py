@@ -31,7 +31,7 @@ def _num(v):
 def output_values(output_path) -> dict[int, Decimal]:
     """par_id -> value from the Output workbook's upload sheet (first figure wins when a par repeats)."""
     wb = openpyxl.load_workbook(output_path, data_only=True, read_only=True)
-    ws = wb["BPC-WF"] if "BPC-WF" in wb.sheetnames else wb[wb.sheetnames[0]]
+    ws = wb[next((n for n in wb.sheetnames if n.endswith("-WF")), wb.sheetnames[0])]   # any sector's upload sheet
     out: dict[int, Decimal] = {}
     for r in ws.iter_rows(values_only=True):
         if len(r) < 5 or r[2] is None:
@@ -59,7 +59,7 @@ def _read_template(path) -> list[list[str]]:
 def output_label(output_path) -> tuple[str, str]:
     """(player, month label) from the Output's title cell, e.g. "nykaa — Oct'26" -> ("nykaa", "Oct'26")."""
     wb = openpyxl.load_workbook(output_path, read_only=True)
-    ws = wb["BPC-WF"] if "BPC-WF" in wb.sheetnames else wb[wb.sheetnames[0]]
+    ws = wb[next((n for n in wb.sheetnames if n.endswith("-WF")), wb.sheetnames[0])]
     head = next(ws.iter_rows(min_row=1, max_row=1, values_only=True))
     wb.close()
     month = str(head[4] or "").strip() if len(head) > 4 else ""

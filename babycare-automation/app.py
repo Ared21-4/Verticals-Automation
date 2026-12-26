@@ -202,6 +202,13 @@ with st.sidebar:
                    help="How far the output moves from the MIS figure toward the level that keeps "
                         "MoM and YoY consistent with the stored history. 0% = the MIS unchanged.")
 
+    st.markdown("### MIS weight")
+    mw = st.slider("MIS weight", 0, 100, 50, 5, format="%d%%", key=f"mw_{player or 'batch'}",
+                   label_visibility="collapsed",
+                   help="How much of the gap between the MIS and what history alone points to is taken this month. "
+                        "50% moves halfway, capped, and the rest closes over the coming months, so a category does not "
+                        "jump against last month or last year. 100% = the MIS as it stands.")
+
     st.toggle("Dark mode", key="dark_mode")
 
     with st.expander("More settings"):
@@ -256,8 +263,8 @@ with g_run:
         ["1 · Upload", "2 · Weights", "3 · Run all" if BATCH else "3 · Validate & run",
          "4 · Results" if BATCH else "4 · Review"])
 with g_out:
-    tab_rebuild, tab_cons, tab_collate, tab_webform = st.tabs(
-        ["From edited Analysis", "Consolidate Outputs", "Collate Analysis", "Webform"])
+    tab_rebuild, tab_cons, tab_collate, tab_webform, tab_userest = st.tabs(
+        ["From edited Analysis", "Consolidate Outputs", "Collate Analysis", "Webform", "User Estimation"])
 
 
 # ================================================================= 1. UPLOAD
@@ -480,7 +487,7 @@ def _run_single(growth_override: dict | None = None, month_=None, player_=None):
                      prior_call_month=st.session_state.get("prior_call_month"),
                      weights_cfg=st.session_state.get("weights_cfg"),
                      extra_sources=_extra_sources(), seasonality_mode=seasonality, store=STORE,
-                     history_weight=hw / 100, growth_override=growth_override)
+                     history_weight=hw / 100, growth_override=growth_override, mis_weight=mw / 100)
 
 
 with tab_run:
@@ -534,7 +541,7 @@ with tab_run:
             res_b = run_batch(
                 bi["players"], month, files_by_player=bi["files"], reference_path=bi["reference"],
                 weights_cfg=st.session_state.get("weights_cfg"), store=STORE,
-                seasonality_mode=seasonality, history_weight=hw / 100, save_history=save_all,
+                seasonality_mode=seasonality, history_weight=hw / 100, save_history=save_all, mis_weight=mw / 100,
                 progress=lambda i, n, name: bar.progress(i / max(n, 1),
                                                          text=f"Running {name}…" if name else "Done"))
             bar.empty()
@@ -1170,6 +1177,66 @@ with tab_webform:
             c1.success(f"{r['name']}: {r['filled']} of {r['rows']} rows filled, {r['null']} null.")
             c2.download_button("Download", Path(r["path"]).read_bytes(), file_name=r["name"], mime="text/csv",
                                key=f"wf_dl_{i}")
+
+
+with tab_userest:
+    from babycare_intel.export import userest as ue
+    with st.container(border=True):
+        section("Add the month to the User Estimation workbook",
+                "Upload the latest User Estimation workbook and the Output or Analysis workbooks of the month "
+                ". A new month column is added after the last one, every formula is carried across, each player's "
+                "Gross GMV and Gross Transactions are filled from its Output (green), and the MoM / YoY columns point at "
+                "the new month. A player with no Output uploaded is left blank, not carried forward. Other platforms and "
+                "assumptions (FK, AZ, frequency ...) carry last month's figure in yellow so you can update them. "
+                "Needs Excel on this machine.")
+        ue_file = st.file_uploader("User Estimation workbook (the latest)", type=["xlsx"], key="ue_file")
+        ue_outs = st.file_uploader("Output, Analysis or consolidated Output workbooks for the month (any mix, one or many players per file)", type=["xlsx"],
+                                   accept_multiple_files=True, key="ue_outs")
+        if ue_file and ue_outs:
+            try:
+                ue_path = _persist(ue_file)
+                ue_plan = ue.plan(ue_path)
+                ue_figs = []
+                for u in ue_outs:
+                    try:
+                        ue_figs += ue.read_outputs([_persist(u)])
+                    except Exception as e:
+                        st.error(f"{u.name}: could not read it as an Output or Analysis workbook ({e})")
+                months = sorted({f["month"] for f in ue_figs if f["month"]})
+                default_m = ue_plan["next_key"] if ue_plan["next_key"] in months else (months[-1] if months else ue_plan["next_key"])
+                ue_month = st.selectbox("Month to add", months or [ue_plan["next_key"]],
+                                        index=(months or [ue_plan["next_key"]]).index(default_m),
+                                        format_func=lambda k: ue._label(k), key="ue_month")
+                ue_m = ue.match(ue_plan, ue_figs, ue_month)
+                st.caption(f"The workbook runs to {ue._label(ue_plan['last_key'])}. "
+                           + ("This month already has a column, so its player figures are refilled."
+                              if ue_month in ue_plan["months"] else f"{ue._label(ue_month)} is added after it."))
+                st.markdown("**What will be filled**")
+                st.caption("Each figure is this workbook's sector only (a platform's Fashion, BPC and Home & Furniture are split, never the platform total); the Note column says how.")
+                st.dataframe(pd.DataFrame([{"Player": e["player"], "Gross GMV (INR Cr)": e["gmv"], "Gross transactions (Mn)": e["txn"],
+                                            "Rows": f"{e['gmv_row'] or '-'} / {e['txn_row'] or '-'}", "From": e["file"],
+                                            "Note": ("transactions " + e["note"]) if e["note"] else ""}
+                                           for e in ue_m["entries"]]), hide_index=True, use_container_width=True)
+                for s in ue_m["skipped"]:
+                    st.warning(f"{s['file']} ({s['player']}) is not used: {s['why']}.")
+                if ue_m["blank"]:
+                    st.warning("Left blank, no Output uploaded for: " + ", ".join(ue_m["blank"]) + ".")
+                if ue_m["carried"]:
+                    st.caption("Carried forward in yellow (no Output behind them): " + ", ".join(ue_m["carried"]) + ".")
+                if st.button("Add the month and fill", type="primary", key="ue_go", disabled=not ue_m["entries"]):
+                    dst = Path("outputs") / "user_estimation" / f"{Path(ue_file.name).stem} - {ue._label(ue_month)}.xlsx"
+                    with st.spinner("Excel is adding the month..."):
+                        st.session_state.ue_done = {**ue.apply(ue_path, dst, ue_month, ue_plan, ue_m), "path": str(dst)}
+            except Exception as e:
+                st.error(str(e))
+        d = st.session_state.get("ue_done")
+        if d:
+            st.success(f"{d['month']} added in column {d['column']}: {d['filled']} figures filled, "
+                       f"{d['blank_rows']} player rows left blank (no Output), {d['carried_rows']} other typed rows carried forward "
+                       f"(yellow), {d['growth_cells']} MoM / YoY cells updated.")
+            st.download_button("Download the User Estimation workbook", Path(d["path"]).read_bytes(),
+                               file_name=Path(d["path"]).name, key="ue_dl", type="primary",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
 def openpyxl_titles(path) -> list[str]:

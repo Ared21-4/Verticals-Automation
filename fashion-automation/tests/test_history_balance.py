@@ -81,7 +81,7 @@ def test_history_is_trusted_less_when_it_has_sat_far_from_the_mis():
 
 def go(tmp, **kw):
     return run_month("Nykaa Fashion", MONTH, mis_path=str(MIS), transcript_path=str(CALL),
-                     out_dir=tmp.mktemp("o"), store=Store(tmp.mktemp("d")), **kw)
+                     out_dir=tmp.mktemp("o"), store=Store(tmp.mktemp("d")), **{"mis_weight": 1.0, **kw})
 
 
 @pytest.fixture(scope="module")
@@ -184,7 +184,7 @@ def test_history_is_saved_as_the_mis_reports_not_as_the_balanced_output(tmp_path
     store = Store(tmp_path_factory.mktemp("d"))
     mis = _clean_mis(tmp_path_factory.mktemp("m"))
     r = run_month("Nykaa Fashion", MONTH, mis_path=str(mis), transcript_path=str(CALL),
-                  out_dir=tmp_path_factory.mktemp("o"), store=store, save_history=True)
+                  out_dir=tmp_path_factory.mktemp("o"), store=store, save_history=True, mis_weight=1.0)
     assert r.ok and "history_saved" in r.manifest
     block = load_overlay(store.root, "nykaa_fashion")["months"][MONTH]
     row = str(r.config["platform_rows"]["gross_gmv"])
@@ -202,11 +202,11 @@ def test_the_next_month_trusts_history_less_after_it_sat_far_from_the_mis(tmp_pa
     out = tmp_path_factory.mktemp("o")
     mis = _clean_mis(tmp_path_factory.mktemp("m"))
     run_month("Nykaa Fashion", MONTH, mis_path=str(mis), transcript_path=str(CALL),
-              out_dir=out, store=store, save_history=True)
+              out_dir=out, store=store, save_history=True, mis_weight=1.0)
     assert [c["month"] for c in calibration_records(store.root, "nykaa_fashion", "2026-10")] == [MONTH]
 
     mis_oct = _clean_mis(tmp_path_factory.mktemp("m"), "Oct'26", gross_mult=1.03, mom=0.03, yoy=0.40)
-    nxt = run_month("Nykaa Fashion", "2026-10", mis_path=str(mis_oct), out_dir=out, store=store)
+    nxt = run_month("Nykaa Fashion", "2026-10", mis_path=str(mis_oct), out_dir=out, store=store, mis_weight=1.0)
     rc = nxt.estimate.reconciliations[241]
     assert rc.blend_weight is not None and rc.blend_weight < 1.0
     assert "saved month" in rc.weight_basis

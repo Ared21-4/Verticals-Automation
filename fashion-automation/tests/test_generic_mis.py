@@ -31,14 +31,14 @@ def run(tmp_path_factory):
     # history_weight=0: the MIS exactly as reported. The history balance is tested separately.
     return run_month("Nykaa Fashion", MONTH, mis_path=str(MIS), transcript_path=str(CALL),
                      out_dir=tmp_path_factory.mktemp("o"), store=Store(tmp_path_factory.mktemp("d")),
-                     history_weight=0.0)
+                     history_weight=0.0, mis_weight=1.0)
 
 
 @pytest.fixture(scope="module")
 def no_call(tmp_path_factory):
     return run_month("Nykaa Fashion", MONTH, mis_path=str(MIS),
                      out_dir=tmp_path_factory.mktemp("o"), store=Store(tmp_path_factory.mktemp("d")),
-                     history_weight=0.0)
+                     history_weight=0.0, mis_weight=1.0)
 
 
 @pytest.fixture(scope="module")

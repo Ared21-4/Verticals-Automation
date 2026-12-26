@@ -80,6 +80,8 @@ def commit_history(res: "RunResult", store: Store) -> dict:
                "history_gap": abs(rc.balanced_level / rc.level - 1)}
     if res.learning:
         cal.update(res.learning)
+    # what was eased this month, so next month starts from the gap that is still open
+    cal["glide_gaps"] = dict(getattr(res.estimate, "glide_gaps", None) or {})
     saved = save_month(store.root, key, res.month, res.history_estimate, res.reference,
                        res.run_id, anchored, cal)
     return saved
@@ -126,7 +128,11 @@ class RunResult:
 
     @property
     def history_estimate(self):
-        """What is saved as history: the MIS-based figures, not the balanced output."""
+        """What is saved as history. When the MIS was eased toward the trend, the delivered figures are the history
+        (so next month's trend starts from them and the gap to the MIS closes step by step); otherwise the MIS-based
+        figures, not the balanced output."""
+        if self.estimate is not None and getattr(self.estimate, "glide_applied", False):
+            return self.estimate
         return self.mis_only or self.estimate
 
     @property
@@ -199,6 +205,7 @@ def run_month(
     growth_override: dict | None = None,
     prior_call_path: str | None = None,
     prior_call_month: str | None = None,
+    mis_weight: float | None = None,
 ) -> RunResult:
     """Run one reporting month end to end.
 
@@ -389,7 +396,7 @@ def run_month(
     estimator = Estimator(cfg, ref, month, mis, tr, wres.effective,
                           seasonality_mode=seasonality_mode, history_weight=history_weight,
                           past_calibration=past_cal, growth_override=growth_override,
-                          secondary=secondary, prior_call=prior_call)
+                          secondary=secondary, prior_call=prior_call, mis_weight=mis_weight)
     est = estimator.run()
 
     # The same run with the history weight at 0 is the figures as the MIS reports them. It is
@@ -397,10 +404,12 @@ def run_month(
     # output is compared against.
     mis_only = None
     rc = est.reconciliations.get(241)
-    if rc is not None and rc.final_level is not None and abs(rc.final_level / rc.level - 1) > 1e-9:
+    if est.glide_applied or (rc is not None and rc.final_level is not None
+                             and abs(rc.final_level / rc.level - 1) > 1e-9):
+        # the MIS taken as it stands (no history balance, no glide): what the output is compared against
         mis_only = Estimator(cfg, ref, month, mis, tr, wres.effective,
                              seasonality_mode=seasonality_mode, history_weight=0.0,
-                             past_calibration=past_cal, growth_override=growth_override).run()
+                             past_calibration=past_cal, growth_override=growth_override, mis_weight=1.0).run()
 
     # ---- learning record: how far the model's own view was from the MIS and the expert ----
     learn, expert_rows = None, []

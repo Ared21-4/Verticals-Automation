@@ -49,6 +49,9 @@ class MonthEstimate:
     by_par: dict[int, Value] = field(default_factory=dict)
     # growth reconciliations, keyed by par_id (241 gross GMV, 240 AOV)
     reconciliations: dict[int, Any] = field(default_factory=dict)
+    # True when MIS figures were eased toward the history trend instead of taken as they stand
+    glide_applied: bool = False
+    glide_gaps: dict = field(default_factory=dict)   # figures eased this month: {key: {"mis", "new"}}, kept for next month
 
     def set_par(self, par_id: int, v: Value) -> Value:
         self.by_par[par_id] = v
@@ -106,7 +109,11 @@ class Estimator:
         growth_override: dict | None = None,
         secondary=None,
         prior_call: TranscriptData | None = None,
+        mis_weight: float | None = None,
     ):
+        self.mis_weight = mis_weight          # share of the MIS-vs-trend gap taken this month; None = the player's setting
+        self._glide_log: list[dict] = []
+        self._mis_cat_total: float | None = None
         self.secondary = secondary
         self.prior_call = prior_call
         # What earlier months taught the category mix (see bpc_intel/learning.py).
@@ -285,6 +292,214 @@ class Estimator:
                 "PLAUSIBILITY_MOM_PCT", Severity.WARNING,
                 f"{label} moves {value / p - 1:+.1%} month-on-month.", metric=label)
 
+    # ------------------------------------------------------------- MIS glide
+    #
+    # A MIS is one month's view from one source. Taken as a hard input, a category that the MIS happens to
+    # define differently, or books late, jumps against last month and its year-on-year breaks with it. So a
+    # MIS figure is checked against two things history gives: last month's figure and the trend (the engine's
+    # own seasonal estimate, which carries last year's month and the recent growth). A MIS figure that sits
+    # between the two, give or take a small tolerance, is a movement history can explain and is taken as it
+    # stands. Beyond that range only part of the excess is taken, and never more than a cap. Each month's
+    # delivered figure becomes the next month's history, so whatever was held back closes over the months the
+    # MIS keeps arriving, instead of in one step.
+
+    @property
+    def _glide(self) -> dict:
+        g = {"enabled": True, "weight": 0.5,
+             "cap_total": 0.10, "cap_category": 0.15, "cap_asp": 0.05, "cap_pp": 0.015,
+             "tol_total": 0.05, "tol_category": 0.10, "tol_asp": 0.05, "tol_pp": 0.01}
+        g.update(self.cfg.get("mis_glide") or {})
+        if self.mis_weight is not None:
+            g["weight"] = float(self.mis_weight)
+        return g
+
+    @property
+    def glide_on(self) -> bool:
+        return bool(self._glide.get("enabled", True)) and self._glide["weight"] < 0.999 \
+            and self.mis is not None and self.month in self.mis.months
+
+    def _anchor(self, row: int, label: str, unit: str = "", pct: bool = False) -> float | None:
+        """Where the trend puts a figure: last month for a share, the engine's trend estimate for a level."""
+        if row is None or row < 0:
+            return None
+        p = self._prior(row)
+        if pct:
+            return p
+        v = self._estimate_row(row, label, unit, clip_tolerance=0.35)
+        return v.value if v.value is not None else p
+
+    @staticmethod
+    def _ease(mis: float, anchor: float, prior: float | None, w: float, cap: float, tol: float,
+              absolute: bool = False) -> tuple[float, bool, bool]:
+        """(figure, held at the cap, taken as it stands).
+
+        Inside the range spanned by last month and the trend (widened by `tol`) the MIS is taken as it stands.
+        Outside it, `w` of the part beyond the range's edge is taken, by no more than `cap` (a share of the edge,
+        or points when `absolute`)."""
+        pts = [x for x in (anchor, prior) if x is not None]
+        lo, hi = min(pts), max(pts)
+        lo, hi = (lo - tol, hi + tol) if absolute else (lo * (1 - tol), hi * (1 + tol))
+        if lo <= mis <= hi:
+            return mis, False, True
+        edge = hi if mis > hi else lo
+        want = w * (mis - edge)
+        room = cap if absolute else cap * abs(edge)
+        d = max(-room, min(room, want))
+        return edge + d, abs(want) > room + 1e-12, False
+
+    def _gap_ledger(self) -> dict:
+        """Figures last month's run eased: {key: {"mis", "new"}} - the MIS figure and what was delivered."""
+        if not hasattr(self, "_ledger_cache"):
+            led = {}
+            for c in self.past_calibration:
+                if c.get("month") == self.prior and isinstance(c.get("glide_gaps"), dict):
+                    led = c["glide_gaps"]
+            self._ledger_cache = led
+        return self._ledger_cache
+
+    def _gap_carry(self, key: str, mis: float, anchor: float | None, prior: float | None, pct: bool = False):
+        """(anchor, prior, carried?) for a figure last month's run eased. The delivered figure moves with the MIS's
+        own month-on-month movement, so a gap held back last month is not read as a jump this month; the part of the
+        gap still open is then closed by the usual caps, a step at a time."""
+        e = self._gap_ledger().get(key)
+        if not e or not self.glide_on or e.get("mis") is None or e.get("new") is None:
+            return anchor, prior, False
+        m0, d0 = float(e["mis"]), float(e["new"])
+        if pct:
+            c = d0 + (mis - m0)
+        elif m0 > 0 and d0 > 0:
+            c = d0 * mis / m0
+        else:
+            return anchor, prior, False
+        return c, c, True
+
+    def _record_glide(self, label: str, mis: float, new: float, anchor: float, prior: float | None,
+                      capped: bool, pct: bool = False, key: str | None = None, carried: float | None = None) -> None:
+        f = (lambda x: f"{x:.1%}") if pct else (lambda x: f"{x:,.1f}")
+        w = self._glide["weight"]
+        self._glide_log.append({"label": label, "mis": mis, "new": new, "anchor": anchor, "prior": prior,
+                                "capped": capped, "pct": pct})
+        if key is not None:
+            self.out.glide_gaps[key] = {"mis": mis, "new": new}
+        self.out.glide_applied = True
+        mom = ""
+        if prior:
+            mom = (f" Against last month's {f(prior)} that is {(new - prior) * 100:+.1f} pts (the MIS alone: "
+                   f"{(mis - prior) * 100:+.1f} pts)." if pct else
+                   f" Against last month's {f(prior)} that is {new / prior - 1:+.1%} (the MIS alone: {mis / prior - 1:+.1%}).")
+        self.out.adjustments.append(Adjustment(
+            metric=label, driver="MIS glide", before=mis, after=new,
+            rationale=((f"Last month's run held this figure back from the MIS. Moving it with the MIS's own month-on-month "
+                        f"change gives {f(carried)} as the starting point. " if carried is not None else "")
+                       + f"The MIS reports {f(mis)}. Last month was {f(prior) if prior else 'not available'} and the history "
+                       f"trend points to {f(anchor)}; the MIS is outside the range between them, so {w:.0%} of the part "
+                       f"beyond it is taken" + (", held at the cap" if capped else "") + f", giving {f(new)}." + mom
+                       + " What was held back closes over the following months."),
+            source="MIS, last month and the history trend"))
+
+    def _glide_value(self, v: Value, row: int, label: str, unit: str, cap_key: str, pct: bool = False,
+                     force: bool = False) -> Value:
+        """A MIS-reported figure checked against last month and the trend, and eased if it is outside their range;
+        the MIS figure stays on the Value."""
+        if not self.glide_on or v.value is None or (
+                not force and v.provenance not in (Provenance.REPORTED, Provenance.CALIBRATED)):
+            return v
+        a = self._anchor(row, label, unit, pct)
+        if a is None or (not pct and a <= 0):
+            return v
+        prior = self._prior(row)
+        mis = v.uncalibrated if v.uncalibrated is not None else v.value
+        g = self._glide
+        a_use, p_use, was = self._gap_carry(str(row), v.value, a, prior, pct)
+        new, capped, held = self._ease(v.value, a_use, p_use, g["weight"], g[cap_key], g[cap_key.replace("cap_", "tol_")],
+                                       absolute=pct)
+        if held or abs(new - v.value) <= 1e-9 * max(1.0, abs(v.value)):
+            return v
+        self._record_glide(label, v.value, new, a_use, prior, capped, pct, key=str(row), carried=p_use if was else None)
+        f = (lambda x: f"{x:.1%}") if pct else (lambda x: f"{x:,.1f}")
+        return Value(new, Provenance.CALIBRATED, unit, source=v.source,
+                     method=f"{v.method}; the MIS figure {f(v.value)} eased to {f(new)}: it was outside the range "
+                            f"between last month and the history trend ({f(a)})",
+                     confidence=Confidence.MEDIUM, uncalibrated=mis)
+
+    def _glide_categories(self, acc_gmv: dict[str, float], acc_units: dict[str, float]) -> dict[str, float]:
+        """Check the MIS category GMV (and ASP) against each category's last month and trend, ease what falls outside,
+        then hold the platform total to its own checked figure, so the categories still add up to the platform.
+        Edits the dicts in place and returns the MIS figure of each category that moved."""
+        if not self.glide_on or not acc_gmv:
+            return {}
+        g, w = self._glide, self._glide["weight"]
+        anchors, priors = {}, {}
+        for k in acc_gmv:
+            a = self._anchor(self.L2[k]["gmv"], self.L2[k]["label"], "INR Cr")
+            if a and a > 0:
+                anchors[k] = a
+            priors[k] = self.ref.value(self.L2[k]["gmv"], self.prior)
+        real_priors, carried = dict(priors), {}
+        for k in list(anchors):
+            anchors[k], priors[k], was = self._gap_carry(f"{self.L2[k]['gmv']}g", acc_gmv[k], anchors[k], priors[k])
+            if was:
+                carried[k] = priors[k]
+        if not anchors:
+            return {}
+        mis_gmv, mis_units = dict(acc_gmv), dict(acc_units)
+        new, capped = {}, {}
+        for k, m in mis_gmv.items():
+            if k in anchors:
+                new[k], capped[k], _ = self._ease(m, anchors[k], priors[k], w, g["cap_category"], g["tol_category"])
+            else:
+                new[k], capped[k] = m, False
+        mis_total = sum(mis_gmv.values())
+        anchor_total = sum(anchors.get(k, mis_gmv[k]) for k in mis_gmv)
+        prior_total = sum(priors[k] for k in mis_gmv if priors[k] is not None) or None
+        total_new, total_capped, total_held = self._ease(mis_total, anchor_total, prior_total, w, g["cap_total"], g["tol_total"])
+        # the categories add up to the platform's checked figure: a total taken as it stands keeps every MIS category
+        if total_held:
+            new = dict(mis_gmv)
+        scale = total_new / sum(new.values()) if sum(new.values()) > 0 else 1.0
+        moved = {}
+        for k in list(acc_gmv):
+            acc_gmv[k] = new[k] * scale
+            u = mis_units.get(k)
+            if u and u > 0:
+                a_mis = mis_gmv[k] * 10.0 / u
+                a_anchor = self._anchor(self.L2[k]["asp"], f"{self.L2[k]['label']} ASP", "INR")
+                if a_anchor and a_anchor > 0:
+                    a_new, _, _ = self._ease(a_mis, a_anchor, self.ref.value(self.L2[k]["asp"], self.prior), w,
+                                             g["cap_asp"], g["tol_asp"])
+                    acc_units[k] = acc_gmv[k] * 10.0 / a_new
+                else:
+                    acc_units[k] = u * acc_gmv[k] / mis_gmv[k]
+            if abs(acc_gmv[k] / mis_gmv[k] - 1) > 1e-6:
+                moved[k] = mis_gmv[k]
+                self._record_glide(f"{self.L2[k]['label']} shipped GMV", mis_gmv[k], acc_gmv[k], anchors.get(k, mis_gmv[k]),
+                                   real_priors[k], capped[k] or total_capped, key=f"{self.L2[k]['gmv']}g",
+                                   carried=carried.get(k))
+        self._mis_cat_total = mis_total
+        self.out.glide_applied = self.out.glide_applied or bool(moved)
+        return moved
+
+    def _glide_summary(self) -> None:
+        """One finding that says how far the MIS was eased and what is left of the gap."""
+        log = self._glide_log
+        if not log:
+            return
+        n_cap = sum(1 for x in log if x["capped"])
+        big = sorted(log, key=lambda x: -abs(x["mis"] - x["new"]) / max(abs(x["mis"]), 1e-9))[:6]
+        f = lambda x, p: f"{x:.1%}" if p else f"{x:,.1f}"
+        lines = " | ".join(f"{x['label']}: MIS {f(x['mis'], x['pct'])} -> {f(x['new'], x['pct'])}" for x in big)
+        w = self._glide["weight"]
+        self.out.finding(
+            "MIS_GLIDE", Severity.INFO,
+            f"{len(log)} MIS figures were eased because they sat outside the range between last month and the history "
+            f"trend ({n_cap} held at the cap).",
+            "A MIS figure is not applied as a hard input. One that sits between last month's figure and the history "
+            f"trend (give or take a small tolerance) is a movement history can explain and is taken as it stands. "
+            f"Beyond that range {w:.0%} of the excess is taken, no more than the caps, so a category or metric does not "
+            "jump against last month or last year. The delivered figures become next month's history, so the rest "
+            "closes as the MIS keeps arriving. Biggest moves: " + lines + ". The MIS figures are kept on the Vs MIS "
+            "sheet. Set the MIS weight to 100% to take the MIS as it stands.")
+
     # ------------------------------------------------------------------- run
 
     def run(self) -> MonthEstimate:
@@ -313,6 +528,7 @@ class Estimator:
         self._step_growth_reconciliation()
         self._step_asp_from_units()
         self._publish_virtual()
+        self._glide_summary()
         return self.out
 
     def _step_known_splits(self) -> None:
@@ -472,8 +688,9 @@ class Estimator:
                 "It may include RTO or other leakage, which the model counts separately. "
                 "Used as supplied; supply the expert call or confirm the definition.",
                 metric="cancellation_pct")
-        return Value(c, Provenance.REPORTED, "%", source=src,
-                     method="MIS reported cancellation rate", confidence=Confidence.HIGH)
+        return self._glide_value(Value(c, Provenance.REPORTED, "%", source=src,
+                                       method="MIS reported cancellation rate", confidence=Confidence.HIGH),
+                                 P["cancellation_pct"], "Cancellation %", "%", "cap_pp", pct=True)
 
     # ------------------------------------------------ 0. calendar / seasonality
 
@@ -600,6 +817,7 @@ class Estimator:
                              "mis_taxonomy_map in the player configuration.")
 
         residual = self._carve_residual(acc_gmv, acc_units)
+        eased = self._glide_categories(acc_gmv, acc_units)        # MIS figure of each category that was eased
 
         # Provenance depends on how the figure reached the model taxonomy. Only a
         # category that maps one-to-one onto a MIS line is a reported actual; an
@@ -627,8 +845,13 @@ class Estimator:
             src = (f"MIS {month_label(self.month)} category GMV"
                    if origin in ("direct", "merge", "split")
                    else f"{self.ref.model_sheet} {month_label(self.prior)} share")
+            if key in eased:
+                prov, conf = Provenance.CALIBRATED, Confidence.MEDIUM
+                how += (f"; the MIS figure of {eased[key]:,.1f} Cr is eased toward the history trend, "
+                        f"{self._glide['weight']:.0%} of the gap taken")
             self.out.l2[key] = {
-                "gmv": Value(g, prov, "INR Cr", source=src, method=how, confidence=conf),
+                "gmv": Value(g, prov, "INR Cr", source=src, method=how, confidence=conf,
+                             uncalibrated=eased.get(key)),
                 "units": Value(
                     u, Provenance.DERIVED if origin != "residual" else Provenance.ESTIMATED,
                     "Mn", source=src,
@@ -638,10 +861,11 @@ class Estimator:
                 else null("Mn", "no MIS ASP for this category"),
                 "asp": Value(
                     a,
-                    Provenance.REPORTED if origin == "direct" else
+                    (Provenance.CALIBRATED if key in eased else Provenance.REPORTED) if origin == "direct" else
                     (Provenance.ESTIMATED if origin == "residual" else Provenance.DERIVED),
                     "INR", source=src,
-                    method=("MIS reported category ASP" if origin == "direct"
+                    method=(("MIS reported category ASP" + (", eased toward the history trend" if key in eased else ""))
+                            if origin == "direct"
                             else "ASP = allocated GMV x 10 / allocated units"),
                     confidence=conf) if a is not None
                 else null("INR", "no MIS ASP for this category"),
@@ -940,7 +1164,13 @@ class Estimator:
                       source=f"MIS {month_label(self.month)} category GMV",
                       method="sum of MIS category GMV mapped to the model taxonomy",
                       confidence=Confidence.HIGH)
-            if shipped_mis is not None and abs(l2_total / shipped_mis - 1) > 0.002:
+            if self._mis_cat_total and abs(l2_total / self._mis_cat_total - 1) > 1e-6:
+                v = Value(l2_total, Provenance.CALIBRATED, "INR Cr",
+                          source=f"MIS {month_label(self.month)} category GMV",
+                          method=(f"sum of the category GMV after the MIS glide: the MIS total of "
+                                  f"{self._mis_cat_total:,.1f} Cr is eased toward the history trend"),
+                          confidence=Confidence.MEDIUM, uncalibrated=self._mis_cat_total)
+            elif shipped_mis is not None and abs(l2_total / shipped_mis - 1) > 0.002:
                 v.with_note(
                     f"MIS states {shipped_mis:,.1f}; the category sum of {l2_total:,.1f} is used "
                     "so the category build reconciles exactly to the platform total.")
@@ -978,6 +1208,14 @@ class Estimator:
                 if abs(bal.value / gv.value - 1) > 1e-9:
                     self._follow_gross(bal.value / gv.value)
                 gv = bal
+            elif self.glide_on and l2_total <= 0 and shipped_mis is not None:
+                # A player that reports shipped GMV but no category GMV: the derived gross GMV is eased toward its
+                # trend, and the shipped GMV and categories follow it.
+                gl = self._glide_value(gv, P["gross_gmv"], "Gross GMV", "INR Cr", "cap_total", force=True)
+                if gl is not gv:
+                    self._follow_gross(gl.value / gv.value)
+                    gl.uncalibrated = gv.value
+                    gv = gl
             self.out.set(P["gross_gmv"], gv)
             mis_gross = (self.mis.value(self.month, names.get("gross_gmv", "Gross GMV at SP"),
                                         secs.get("overall", "Overall"))
@@ -1068,10 +1306,20 @@ class Estimator:
         """
         P = self.P
         if gross_mis is not None:
-            self.out.set(P["gross_gmv"], self._balance_gross(Value(
+            bal = self._balance_gross(Value(
                 gross_mis, Provenance.REPORTED, "INR Cr",
                 source=f"MIS {month_label(self.month)}",
-                method="MIS reported Gross GMV", confidence=Confidence.HIGH)))
+                method="MIS reported Gross GMV", confidence=Confidence.HIGH))
+            gv_ = self._glide_value(bal, P["gross_gmv"], "Gross GMV", "INR Cr", "cap_total")
+            if gv_ is not bal:
+                gv_.uncalibrated = gross_mis          # the MIS figure, not the history-balanced one
+            if gv_ is not bal and abs(gv_.value / bal.value - 1) > 1e-9 and self.out.reconciliations.get(241) is not None:
+                r_ = self.out.reconciliations[241]
+                r_.final_level = gv_.value
+                r_.mom_final = (gv_.value / self._prior(P["gross_gmv"]) - 1) if self._prior(P["gross_gmv"]) else None
+                r_.yoy_final = (gv_.value / self.ref.value(P["gross_gmv"], self.yoy_month) - 1) \
+                    if self.ref.value(P["gross_gmv"], self.yoy_month) else None
+            self.out.set(P["gross_gmv"], gv_)
         else:
             stated = self._call_stated_gmv
             if stated:
@@ -1182,10 +1430,13 @@ class Estimator:
                                  secs.get("overall", "Overall"))
 
         if ret is not None:
-            self.out.set(P["returns_pct"], Value(
+            rv = self._glide_value(Value(
                 ret, Provenance.REPORTED, "%",
                 source=f"MIS {month_label(self.month)} Returns",
-                method="MIS reported returns rate", confidence=Confidence.HIGH))
+                method="MIS reported returns rate", confidence=Confidence.HIGH),
+                P["returns_pct"], "Returns %", "%", "cap_pp", pct=True)
+            ret = rv.value
+            self.out.set(P["returns_pct"], rv)
             self._plausibility("returns_pct", P["returns_pct"], ret, "Returns %")
             # The model splits returns into RTO and RVP; the MIS gives only the total.
             h_rto = self._prior(P["rto_pct"]) or 0.0
@@ -1209,9 +1460,10 @@ class Estimator:
             for key, lbl in (("rto_pct", "RTO %"), ("rvp_pct", "RVP %")):
                 row, mv = P[key], mis_rr[key]
                 if mv is not None:
-                    self.out.set(row, Value(
+                    self.out.set(row, self._glide_value(Value(
                         mv, Provenance.REPORTED, "%", source=f"MIS {month_label(self.month)}",
-                        method=f"MIS reported {lbl}", confidence=Confidence.HIGH))
+                        method=f"MIS reported {lbl}", confidence=Confidence.HIGH),
+                        row, lbl, "%", "cap_pp", pct=True))
                 else:
                     v = self._estimate_row(row, lbl, "%", clip_tolerance=0.10)
                     if self.gm is not None:
@@ -1242,10 +1494,12 @@ class Estimator:
 
         mis_asp = self.gm.overall.get("asp") if self.gm else None
         if mis_asp:
-            asp = mis_asp
-            self.out.set(P["asp"], Value(
+            av = self._glide_value(Value(
                 mis_asp, Provenance.REPORTED, "INR", source=f"MIS {month_label(self.month)}",
-                method="MIS reported Platform ASP", confidence=Confidence.HIGH))
+                method="MIS reported Platform ASP", confidence=Confidence.HIGH),
+                P["asp"], "ASP", "INR", "cap_asp")
+            asp = av.value
+            self.out.set(P["asp"], av)
         elif units > 0 and shipped is not None:
             asp = shipped * 10.0 / units
             self.out.set(P["asp"], Value(
@@ -1276,11 +1530,13 @@ class Estimator:
                           and lo <= mis_aov / hist_aov.value <= hi)
 
         if accept_aov:
-            self.out.set(P["aov"], Value(
+            av = self._glide_value(Value(
                 mis_aov, Provenance.REPORTED, "INR", source=f"MIS {month_label(self.month)}",
                 method=f"MIS reported AOV, within {lo:.0%}-{hi:.0%} of the history-based "
                        f"{hist_aov.value:,.0f}, so it is on the model's definition",
-                confidence=Confidence.HIGH))
+                confidence=Confidence.HIGH), P["aov"], "AOV", "INR", "cap_asp")
+            mis_aov = av.value
+            self.out.set(P["aov"], av)
             if asp:
                 self.out.set(P["basket_size"], Value(
                     mis_aov / asp, Provenance.DERIVED, "#",
@@ -1485,13 +1741,19 @@ class Estimator:
         reported = [k for k, _ in geo_map if names.get(k, k) in geo]
 
         if len(reported) == 3:
+            gv3 = {key: self._glide_value(Value(
+                geo[names.get(key, key)], Provenance.REPORTED, "%",
+                source=f"MIS {month_label(self.month)} {geo_sec}",
+                method="MIS reported geographic split", confidence=Confidence.HIGH),
+                row, f"{names.get(key, key)} share", "%", "cap_pp", pct=True) for key, row in geo_map}
+            tot3 = sum(v.value for v in gv3.values())
+            if abs(tot3 - 1) > 1e-6 and tot3 > 0:          # the three tiers still add to 100%
+                gv3 = {k: Value(v.value / tot3, v.provenance, "%", source=v.source, method=v.method,
+                                confidence=v.confidence, uncalibrated=v.uncalibrated) for k, v in gv3.items()}
             for key, row in geo_map:
                 nm = names.get(key, key)
-                self.out.set(row, Value(
-                    geo[nm], Provenance.REPORTED, "%",
-                    source=f"MIS {month_label(self.month)} {geo_sec}",
-                    method="MIS reported geographic split", confidence=Confidence.HIGH))
-                self._plausibility(f"{key}_pct", row, geo[nm], f"{nm} share")
+                self.out.set(row, gv3[key])
+                self._plausibility(f"{key}_pct", row, gv3[key].value, f"{nm} share")
         else:
             # Estimate the two leading tiers and take the third as the residual,
             # as the reference model does, so the split always sums to 1.
@@ -1534,10 +1796,11 @@ class Estimator:
             self.mis and self.month in self.mis.months) else {}
         cod_name = names.get("cod", "COD (%)")
         if cod_name in pay:
-            self.out.set(P["cod_pct"], Value(
+            self.out.set(P["cod_pct"], self._glide_value(Value(
                 pay[cod_name], Provenance.REPORTED, "%",
                 source=f"MIS {month_label(self.month)} {pay_sec}",
-                method="MIS reported COD share", confidence=Confidence.HIGH))
+                method="MIS reported COD share", confidence=Confidence.HIGH),
+                P["cod_pct"], "COD share", "%", "cap_pp", pct=True))
         else:
             v = self._estimate_row(P["cod_pct"], "COD share", "%", clip_tolerance=0.08)
             v.with_note("The MIS payment-split rows are blank for this month.")
@@ -1819,6 +2082,36 @@ class Estimator:
                     f"The MIS reports no GMV for {len(kept)} categor{'y' if len(kept) == 1 else 'ies'} that had a share "
                     f"last month ({held:.1%} of GMV in this estimate). They are estimated from history so they stay in "
                     "the output and the parts add up; supply the MIS figure to replace the estimate.")
+            if self.glide_on:
+                labels = {lf["share"]: lf["label"] for lf in leaves}
+                before = sum(v.value for v in est_share.values() if v.value is not None)
+                eased: dict[int, tuple[Value, float, float, bool]] = {}
+                for p, v in list(est_share.items()):
+                    row = self._par_row(p)
+                    a = self._prior(row) if row != ABSENT_ROW else None
+                    if v.value is None or v.provenance is Provenance.ESTIMATED or not a or a <= 0:
+                        continue
+                    g_ = self._glide
+                    new, capped, held = self._ease(v.value, a, a, g_["weight"], g_["cap_category"], g_["tol_category"])
+                    if held:
+                        continue
+                    eased[p] = (v, new, a, capped)
+                if eased:
+                    scale = before / sum((eased[p][1] if p in eased else v.value) for p, v in est_share.items()
+                                         if v.value is not None)
+                    wt = self._glide["weight"]
+                    for p, (v, new, a, capped) in eased.items():
+                        final = new * scale
+                        self._record_glide(f"{labels.get(p, p)} share of GMV", v.value, final, a,
+                                           self._prior(self._par_row(p)), capped, pct=True)
+                        est_share[p] = Value(final, Provenance.CALIBRATED, "%", source=v.source,
+                                             method=f"{v.method}; the MIS share of {v.value:.1%} eased toward the "
+                                                    f"history trend ({wt:.0%} of the gap)",
+                                             confidence=Confidence.MEDIUM, uncalibrated=v.value)
+                    for p, v in list(est_share.items()):
+                        if p not in eased and v.value is not None and abs(scale - 1) > 1e-9:
+                            est_share[p] = Value(v.value * scale, v.provenance, "%", source=v.source, method=v.method,
+                                                 confidence=v.confidence, uncalibrated=v.uncalibrated)
             for p in missing:
                 est_share[p] = null("%", "not supplied in the MIS (blank or zero)")
             for p in share_pars:
@@ -1887,9 +2180,11 @@ class Estimator:
             mc = mis_cats.get(lf["share"])
             asp = None
             if mc is not None and mc.asp:
-                asp = Value(mc.asp, Provenance.REPORTED, "INR",
-                            source=f"MIS {month_label(self.month)} category ASP",
-                            method="MIS reported category ASP", confidence=Confidence.HIGH)
+                leaf_label = lf["label"]
+                asp = self._glide_value(Value(
+                    mc.asp, Provenance.REPORTED, "INR", source=f"MIS {month_label(self.month)} category ASP",
+                    method="MIS reported category ASP", confidence=Confidence.HIGH),
+                    self._par_row(lf["asp"]), f"{leaf_label} ASP", "INR", "cap_asp")
             elif self._par_row(lf["asp"]) != ABSENT_ROW:
                 asp = self._estimate_row(self._par_row(lf["asp"]), f"{lf['label']} ASP",
                                          "INR", clip_tolerance=0.20)

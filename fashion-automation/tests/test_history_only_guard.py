@@ -25,7 +25,7 @@ pytestmark = pytest.mark.skipif(not (MIS.exists() and CALL.exists()), reason="fi
 
 
 def go(tmp, **kw):
-    return run_month("Nykaa Fashion", MONTH, out_dir=tmp.mktemp("o"), store=Store(tmp.mktemp("d")), **kw)
+    return run_month("Nykaa Fashion", MONTH, out_dir=tmp.mktemp("o"), store=Store(tmp.mktemp("d")), **{"mis_weight": 1.0, **kw})
 
 
 def gross(r):

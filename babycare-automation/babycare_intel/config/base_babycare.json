@@ -101,6 +101,18 @@
       "note": "Check whether MIS users are transacting users or a reached base."
     }
   },
+  "mis_glide": {
+    "enabled": true,
+    "weight": 0.5,
+    "cap_total": 0.1,
+    "cap_category": 0.15,
+    "cap_asp": 0.05,
+    "cap_pp": 0.015,
+    "tol_total": 0.05,
+    "tol_category": 0.1,
+    "tol_asp": 0.05,
+    "tol_pp": 0.01
+  },
   "plausibility_bounds": {
     "cancellation_pct": {
       "max_abs_mom_delta": 0.04

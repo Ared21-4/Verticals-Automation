@@ -1497,10 +1497,12 @@ def _link_formulas(ws, arow: dict[int, int], col: str, curv: dict[int, Any], cfg
             ish = lf.get("items_share")
             if ish and have(ish) and lf.get("items") in mine and val(tot):
                 put(ish, f"={cell(lf['items'])}/{cell(tot)}", val(lf["items"]) / val(tot))
+    asp_cands: list[tuple[str, float]] = []      # platform-ASP formulas, tried again below if none matched the figure
     if AS is not None and have(AS):
         if tot and have(tot, S) and val(tot):                     # shipped GMV over the units sold
-            put(AS, f"={cell(S)}*10^7/{cell(tot)}" + (f"/{it_scale:.0f}" if it_scale != 1 else ""),
-                val(S) * 1e7 / val(tot) / it_scale)
+            f_ = f"={cell(S)}*10^7/{cell(tot)}" + (f"/{it_scale:.0f}" if it_scale != 1 else "")
+            asp_cands.append((f_, val(S) * 1e7 / val(tot) / it_scale))
+            put(AS, f_, asp_cands[-1][1])
         terms = [(lf["gmv"], lf["asp"]) for lf in leaves
                  if lf.get("asp") in arow and have(lf["gmv"], lf["asp"]) and val(lf["asp"])]
         if terms and AS not in linked:
@@ -1508,8 +1510,10 @@ def _link_formulas(ws, arow: dict[int, int], col: str, curv: dict[int, Any], cfg
             den = "+".join(f"{cell(g)}/{cell(a_)}" for g, a_ in terms)
             dv = sum(val(g) / val(a_) for g, a_ in terms)
             for num in roots + ([S] if S is not None else []):
-                if have(num) and put(AS, f"={cell(num)}/({den})", val(num) / dv):
-                    break
+                if have(num):
+                    asp_cands.append((f"={cell(num)}/({den})", val(num) / dv))
+                    if put(AS, *asp_cands[-1]):
+                        break
 
     # ---- the sheet's category units block: leaf = share x shipped x 10 / ASP, groups and the total are sums
     lay = unit_layout(ref) if ref is not None else None
@@ -1561,8 +1565,22 @@ def _link_formulas(ws, arow: dict[int, int], col: str, curv: dict[int, Any], cfg
         if tot_u is not None and have(tot_u):
             cands.append((cell(tot_u), val(tot_u)))
         for den, dv in cands:
-            if AS is not None and have(AS, S) and dv and put(AS, f"={cell(S)}*10/({den})", val(S) * 10 / dv, 5e-3):
-                break
+            if AS is not None and have(AS, S) and dv:
+                asp_cands.append((f"={cell(S)}*10/({den})", val(S) * 10 / dv))
+                if put(AS, *asp_cands[-1], 5e-3):
+                    break
+
+    # ---- the platform ASP is always a formula (shipped GMV over the units sold), as in the masters. When the player's
+    #      MIS reports its own ASP and the category units imply another, the formula still wins and the reported
+    #      figure is kept in a note on the cell, so the difference is visible rather than a typed number.
+    if AS is not None and AS in arow and AS not in linked and asp_cands and val(AS) is not None:
+        keep = val(AS)
+        f_, v_ = asp_cands[0]
+        if put(AS, f_, v_, tol=float("inf")):
+            from openpyxl.comments import Comment
+            ws[cell(AS)].comment = Comment(
+                f"The MIS reported {keep:,.0f}. This cell is now shipped GMV over total units sold "
+                f"(about {v_:,.0f}), so it follows the category GMV and ASP above.", "Portal")
 
     # ---- the Category Shipped GMV / ASP / Items blocks: items = GMV x 10 / ASP, total = their sum, ASP = shipped x 10 / total
     blk = item_blocks(ref) if ref is not None else None
@@ -1638,8 +1656,21 @@ def _link_formulas(ws, arow: dict[int, int], col: str, curv: dict[int, Any], cfg
         bucket_pars.update(int(p) for p in v_)
     live_b = [p for p in sorted(bucket_pars) if p in arow and val(p) is not None]
     if len(live_b) >= 2 and have(S) and val(S) and abs(sum(val(p) for p in live_b) - val(S)) <= 1e-6 * max(1.0, val(S)):
-        for p in live_b:
-            put(p, f"={cell(S)}*{val(p) / val(S):.12g}", val(p))
+        # the percentages sit in their own section below the table, so editing one moves the absolute bucket
+        r0 = max(ws.max_row, max(arow.values())) + 2
+        ws.cell(r0, 3, "Price bucket share of shipped GMV (edit a % and the bucket GMV above follows)").font = TD_B
+        for i, p in enumerate(live_b, start=1):
+            r_ = r0 + i
+            ws.cell(r_, 3, f"{ws.cell(arow[p], 3).value or p} - % of shipped GMV").font = TD
+            ws.cell(r_, 4, "%").font = TD
+            sc = ws[f"{col}{r_}"]
+            sc.value, sc.number_format, sc.font = val(p) / val(S), "0.00%", TD
+            put(p, f"={cell(S)}*{col}{r_}", val(p))
+        rt = r0 + len(live_b) + 1
+        ws.cell(rt, 3, "Total of the buckets (should be 100%)").font = TD_B
+        ws.cell(rt, 4, "%").font = TD
+        tc = ws[f"{col}{rt}"]
+        tc.value, tc.number_format, tc.font = f"=SUM({col}{r0 + 1}:{col}{r0 + len(live_b)})", "0.00%", TD_B
 
     # ---- splits: the last member present is 1 - the others
     groups = [list(g) for g in (cfg.get("split_groups") or {}).get("groups", [])] + [list(g) for g in KNOWN_SPLITS]

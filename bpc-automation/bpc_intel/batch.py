@@ -138,6 +138,7 @@ def run_batch(
     seasonality_mode: str = "auto",
     history_weight: float | None = None,
     save_history: bool = False,
+    mis_weight: float | None = None,
     progress: Callable[[int, int, str], None] | None = None,
 ) -> BatchResult:
     """Run each player in turn. `files_by_player[player]` maps kind -> path (mis, transcript, ...)."""
@@ -157,7 +158,7 @@ def run_batch(
                           mis_path=files.get("mis"), transcript_path=files.get("transcript"),
                           weights_cfg=weights_cfg, out_dir=out_dir, store=store,
                           extra_sources=extra, seasonality_mode=seasonality_mode,
-                          history_weight=history_weight, save_history=save_history,
+                          history_weight=history_weight, save_history=save_history, mis_weight=mis_weight,
                           prior_call_path=files.get("prior_call"),
                           prior_call_month=files.get("prior_call_month"))
         except Exception as e:                      # one player must never stop the rest

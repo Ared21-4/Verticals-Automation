@@ -115,7 +115,7 @@ pytestmark_ = pytest.mark.skipif(default_reference() is None or not MIS.exists()
 def run(tmp_path_factory):
     return run_month("Nykaa Fashion", MONTH, mis_path=str(MIS), transcript_path=str(CALL),
                      out_dir=tmp_path_factory.mktemp("o"), store=Store(tmp_path_factory.mktemp("d")),
-                     history_weight=0.0)       # the reconciled-base view describes the MIS level
+                     history_weight=0.0, mis_weight=1.0)       # the reconciled-base view describes the MIS level
 
 
 @pytest.mark.skipif(default_reference() is None or not MIS.exists(), reason="inputs missing")

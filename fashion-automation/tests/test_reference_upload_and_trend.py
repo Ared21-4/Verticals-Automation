@@ -24,7 +24,7 @@ pytestmark = pytest.mark.skipif(default_reference() is None, reason="reference m
 
 
 def go(tmp, player="Nykaa Fashion", **kw):
-    return run_month(player, MONTH, out_dir=tmp.mktemp("o"), store=Store(tmp.mktemp("d")), **kw)
+    return run_month(player, MONTH, out_dir=tmp.mktemp("o"), store=Store(tmp.mktemp("d")), **{"mis_weight": 1.0, **kw})
 
 
 # ----------------------------------------------------------- content recognition

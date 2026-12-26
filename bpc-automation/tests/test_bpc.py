@@ -115,7 +115,7 @@ def test_a_line_without_asp_is_reported_not_hidden():
 # ---------------------------------------------------------------- whole runs
 
 def test_nykaa_with_mis_and_call(tmp_path):
-    res = _run("Nykaa", tmp_path, mis_path=MIS, transcript_path=CALL)
+    res = _run("Nykaa", tmp_path, mis_path=MIS, transcript_path=CALL, mis_weight=1.0)      # the MIS as it stands
     assert res.ok and not res.errors
     est, ref = res.estimate, res.reference
     gross = est.value_for_par(ref, 241)
@@ -134,6 +134,16 @@ def test_nykaa_with_mis_and_call(tmp_path):
                            (4511, 476), (4523, 477), (4535, 478)):
         assert est.value_for_par(ref, target).value == pytest.approx(
             est.value_for_par(ref, source).value), target
+
+
+def test_nykaa_default_run_keeps_the_mis_mix_within_the_cap(tmp_path):
+    res = _run("Nykaa", tmp_path, mis_path=MIS, transcript_path=CALL)          # the default MIS weight
+    est, ref = res.estimate, res.reference
+    assert res.ok and not res.errors
+    assert est.value_for_par(ref, 241).value == pytest.approx(810.0, rel=1e-6)   # between last month and the trend: stands
+    shares = [est.value_for_par(ref, p).value for p in (1580, 1581, 1583)]
+    assert sum(shares) == pytest.approx(1.0, abs=1e-6)
+    assert abs(shares[0] - 5.1 / 8.1) < 0.02                 # a share is eased by at most the cap, never thrown away
 
 
 def test_output_sheet_keeps_the_delivered_order(tmp_path):
