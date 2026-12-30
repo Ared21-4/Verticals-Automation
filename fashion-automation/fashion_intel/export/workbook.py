@@ -2312,6 +2312,36 @@ def _head_at(ws: Worksheet, row: int, labels: list[str]) -> int:
     return row + 1
 
 
+SECTION_BLOCKS = ("Category shipped GMV (INR Cr)", "Category shipped GMV, % of shipped GMV", "Category ASP (INR)",
+                  "Units by category (Mn)", "Units by category, % of total items",
+                  "Fashion shipped GMV by price bucket (INR Cr)")
+
+
+def category_section(question: str) -> str:
+    """The block a question's rows are listed under: all category percentages in one block, all category GMV in
+    another, and the same for category ASP, units and price buckets; anything else under its own question."""
+    q = (question or "").strip()
+    ql = q.lower()
+    if ql.startswith("category asp"):
+        return SECTION_BLOCKS[2]
+    if "number of items" in ql:
+        return SECTION_BLOCKS[3]
+    if "% total items" in ql:
+        return SECTION_BLOCKS[4]
+    if "price bucket" in ql:
+        return SECTION_BLOCKS[5]
+    if ql.startswith("category"):
+        return SECTION_BLOCKS[1] if "%" in q else SECTION_BLOCKS[0]
+    return q
+
+
+def block_for(sec: str, question: str) -> str:
+    """The heading a metric sits under inside its section ("" for none). Key metrics carry one per question;
+    elsewhere only the units and price-bucket blocks do."""
+    b = category_section(question)
+    return b if (sec == "Key metrics" or b in SECTION_BLOCKS) else ""
+
+
 def _history_sheets(wb: Workbook, ref, est, cfg: dict, month: str) -> None:
     """The whole stored series for every metric, with MoM and YoY across it.
 
@@ -2362,15 +2392,33 @@ def _history_sheets(wb: Workbook, ref, est, cfg: dict, month: str) -> None:
                               "Percentage metrics: change in points.")
     rel_m, pp_m, rel_y, pp_y = [], [], [], []
     layout = []                                  # where each metric sits on the History sheet
-    r, sno, last_sec = 5, 0, None
+    r, sno, last_sec, last_q = 5, 0, None, None
+    _sr: dict = {}
+    _br: dict = {}
+    for t, sec, _s, _c in rows:                  # keep each block's rows together, blocks in first-seen order
+        _sr.setdefault(sec, len(_sr))
+        _br.setdefault((sec, block_for(sec, t.parent_question)), len(_br))
+    rows = sorted(rows, key=lambda x: (_sr[x[1]], _br[(x[1], block_for(x[1], x[0].parent_question))]))
     for t, sec, series, cur in rows:
         if sec != last_sec:
             last_sec = sec
+            last_q = None
             for ws_ in (hv, hm, hy):
                 for i in range(1, 5 + len(months)):
                     ws_.cell(r, i).fill = FILL_GROUP
                 ws_.cell(r, 3, sec).font = GROUP
             r += 1
+        q_ = block_for(sec, t.parent_question)
+        if q_ and q_ != last_q:
+            # the question a block of figures answers (e.g. "Category Shipped GMV - BPC") heads them as a row,
+            # instead of being tacked on to every label
+            for ws_ in (hv, hm, hy):
+                for i in range(1, 5 + len(months)):
+                    ws_.cell(r, i).fill = FILL_BAND
+                ws_.cell(r, 3, q_).font = TD_B
+            r += 1
+        if q_:
+            last_q = q_
         sno += 1
         layout.append({"par": t.par_id, "name": t.parameter_name.strip(), "unit": t.unit or "",
                        "sec": sec, "row": r})
@@ -2378,8 +2426,6 @@ def _history_sheets(wb: Workbook, ref, est, cfg: dict, month: str) -> None:
         vfmt = "0.00%" if pct else ("#,##0.00" if (t.unit or "") in ("INR Cr", "Mn", "#", "") else "#,##0")
         gfmt = '0.0" pp"' if pct else "0.0%"
         ctx_label = t.parameter_name.strip()
-        if sec == "Key metrics" and (t.parent_question or "").strip():
-            ctx_label += f" | {t.parent_question.strip()}"          # what the figure belongs to
         for ws_ in (hv, hm, hy):
             for i, x in enumerate([t.par_id, sno, ctx_label, t.unit or ""], 1):
                 c = ws_.cell(r, i, x)

@@ -35,6 +35,7 @@ def read_output(path) -> dict[str, Any]:
     player, label = output_label(path)
     wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
     rows, seen = [], set()
+    sec_now = ""
     for r in _sheet(wb).iter_rows(values_only=True):
         if len(r) < 5 or r[2] is None:
             continue
@@ -46,10 +47,18 @@ def read_output(path) -> dict[str, Any]:
             continue
         seen.add(par)
         d = _num(r[4])
-        rows.append((str(r[0] or "").strip(), str(r[1] or "").strip(), par, str(r[3] or "").strip(),
+        sec_now = str(r[0]).strip() if r[0] not in (None, "") else sec_now      # the sheet names a block once, on its first row
+        rows.append((sec_now, str(r[1] or "").strip(), par, str(r[3] or "").strip(),
                      float(d) if d is not None else None))
     wb.close()
     return {"player": player, "label": label, "month": clientqc.month_key(label.replace(" ", "'")), "rows": rows, "path": str(path)}
+
+
+def _banner(ws, r: int, text: str, width: int) -> None:
+    """A shaded row that names the block of rows below it."""
+    for i in range(1, width + 1):
+        ws.cell(r, i).fill = PatternFill("solid", fgColor="D9E1F2")
+    ws.cell(r, 1, text).font = Font(bold=True, color="1F3864")
 
 
 def canonical(player: str, known: list[str]) -> str | None:
@@ -104,13 +113,17 @@ def build(outputs: list[dict], month: str, ref_path, path, n_hist: int = 14) -> 
             c.alignment = Alignment(horizontal="center" if i > 4 else "left", vertical="center", wrap_text=True)
         ws.row_dimensions[4].height = 30
         cells: dict[int, int] = {}
-        r = 5
+        r, cur_sec = 5, None
         for sec, name, par, unit, val in o["rows"]:
             if val is None and not (hist.get(par, {}).get("series")):
                 continue
+            if sec != cur_sec:                                  # a shaded banner opens each block
+                cur_sec = sec
+                _banner(ws, r, sec or "Other", len(head))
+                r += 1
             pct = "%" in unit
             series = hist.get(par, {}).get("series", {})
-            ws.cell(r, 1, sec)
+            ws.cell(r, 1, sec).font = Font(color="7F7F7F")
             ws.cell(r, 2, name)
             ws.cell(r, 3, unit)
             ws.cell(r, 4, par)
@@ -182,19 +195,23 @@ def build(outputs: list[dict], month: str, ref_path, path, n_hist: int = 14) -> 
         c = allp.cell(3, i, h)
         c.font, c.fill = HEAD, BLUE
         c.alignment = Alignment(horizontal="center" if i > 4 else "left", vertical="center", wrap_text=True)
-    order: list[int] = []
     sec_of: dict[int, str] = {}
+    blocks: dict[str, list[int]] = {}                  # section -> pars, both in the order the Outputs give them
     for p in players:
         for sec, _n, par, _u, _v in p["rows"]:
             if par not in sec_of:
                 sec_of[par] = sec
-                order.append(par)
-    r = 4
-    for par in order:
+                blocks.setdefault(sec, []).append(par)
+    r, cur_sec = 4, None
+    for par in (q for pars_ in blocks.values() for q in pars_):
         if not any(par in p["cells"] for p in players):
             continue
+        if sec_of[par] != cur_sec:
+            cur_sec = sec_of[par]
+            _banner(allp, r, cur_sec or "Other", 4 + len(players))
+            r += 1
         name, unit = label_of[par]
-        allp.cell(r, 1, sec_of[par])
+        allp.cell(r, 1, sec_of[par]).font = Font(color="7F7F7F")
         allp.cell(r, 2, name)
         allp.cell(r, 3, unit)
         allp.cell(r, 4, par)
